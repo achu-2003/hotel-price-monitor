@@ -128,6 +128,27 @@ async def list_hotels(
     return Page[HotelOut](items=[HotelOut.model_validate(h) for h in rows], total=total)
 
 
+async def _open_if_closed(url: str) -> str:
+    """The pasted URL, or the open address for it when robots.txt closes it.
+
+    Agoda's "copy link" gives /accom/property?propertyId=, which its robots.txt
+    has closed since 28 Nov 2026 (see app/adapters/open_address.py). Attached
+    as pasted, the listing would be paused by its very first check.
+    """
+    from fastapi.concurrency import run_in_threadpool
+
+    from app.adapters.open_address import open_address_if_closed
+
+    try:
+        moved = await run_in_threadpool(open_address_if_closed, url)
+    except Exception as exc:  # noqa: BLE001 - attach as pasted; the check will say why
+        log.warning("open_address_lookup_failed", url=url[:120], error=str(exc)[:200])
+        return url
+    if moved:
+        log.info("pasted_url_moved_to_open_address", old=url[:160], new=moved[:160])
+    return moved or url
+
+
 @router.post("/hotels", response_model=HotelOut, status_code=status.HTTP_201_CREATED)
 async def create_hotel(
     payload: HotelCreate, request: Request, session: DbSession, admin: AdminUser
@@ -404,6 +425,7 @@ async def attach_source_from_url(
     """
     await owned_hotel_or_404(session, hotel_id, admin)
 
+    payload.url = await _open_if_closed(str(payload.url))
     detection = detect(str(payload.url))
 
     discovered_config: dict | None = None
@@ -743,6 +765,7 @@ async def replace_hotel_source_url(
 
     current_source = await session.get(Source, hotel_source.source_id)
 
+    payload.url = await _open_if_closed(payload.url)
     detection = detect(payload.url)
     if detection is None:
         # No engine profile, which for an AUTO-DISCOVERED source is normal

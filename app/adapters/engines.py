@@ -412,8 +412,15 @@ ENGINES: tuple[EngineProfile, ...] = (
         # own share and "copy link" hand out (ASG's and Sterling's both came
         # that way). The slug pattern found nothing in it, and the property
         # was attached with no id at all.
-        external_id_pattern=(r"agoda\.com/(?:[a-z]{2}-[a-z]{2}/)?"
-                             r"(?:([^/?]+)/hotel/|accom/property\?(?:[^#]*&)?propertyId=(\d+))"),
+        #
+        # THE NUMBER WINS WHEREVER IT APPEARS. Since 28 Nov 2026 Agoda's
+        # robots.txt closes /accom/property, and those listings are moved to
+        # the property page with their query kept (adapters/open_address.py),
+        # so one URL now carries both a slug and ?propertyId=. Read as the
+        # slug, the same property would come out with a different id from
+        # each form, and "change link" would call it a different hotel.
+        external_id_pattern=(r"agoda\.com/[^#]*?[?&]propertyId=(\d+)"
+                             r"|agoda\.com/(?:[a-z]{2}-[a-z]{2}/)?([^/?]+)/hotel/"),
         notes="OTA fallback, ToS review required. Room names are marketing "
               "copy and meal plans are usually absent, so anything sourced "
               "here is second-class -- prefer the hotel's own engine.",

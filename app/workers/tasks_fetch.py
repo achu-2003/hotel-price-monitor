@@ -822,6 +822,69 @@ def _request_repair(
         logger.warning("repair_request_failed", error=str(exc)[:200])
 
 
+def _move_to_open_address(payload: dict[str, Any], now: datetime, logger) -> str | None:
+    """Point this listing at an address robots.txt allows; the new URL, or None.
+
+    Moves the STORED template (so every later check, repair and dashboard link
+    uses it), then clears what the old address caused: the robots refusals on
+    Attention and the open circuit. Every target on the listing is due at
+    once, so the new address is read on the next dispatch, not in an hour.
+    Never raises: a lookup that fails leaves the refusal to be recorded as it
+    always was.
+    """
+    from sqlalchemy import update
+
+    from app.adapters.open_address import open_address_if_closed
+    from app.db.models import AuditLog, CircuitState, HotelSource, MonitoringError
+
+    try:
+        with sync_session() as session:
+            source = session.get(HotelSource, payload["hotel_source_id"])
+            if source is None:
+                return None
+            new_url = open_address_if_closed(source.url)
+            if not new_url:
+                return None
+            before = {"url": source.url}
+            source.url = new_url
+            # The direct-site adapter reads config["url_template"] before the
+            # row's URL, so a stale copy there would go on asking the old one.
+            config = dict(source.adapter_config or {})
+            if "url_template" in config:
+                config["url_template"] = new_url
+                source.adapter_config = config
+
+            targets = session.execute(
+                select(MonitorTarget).where(MonitorTarget.hotel_source_id == source.id)
+            ).scalars().all()
+            for target in targets:
+                target.circuit_state = CircuitState.CLOSED
+                target.circuit_opened_at = None
+                target.consecutive_failures = 0
+                if target.is_enabled:
+                    target.next_run_at = now
+            if targets:
+                session.execute(
+                    update(MonitoringError)
+                    .where(
+                        MonitoringError.monitor_target_id.in_([t.id for t in targets]),
+                        MonitoringError.error_class == ErrorClass.ROBOTS_DISALLOWED,
+                        MonitoringError.resolved_at.is_(None),
+                    )
+                    .values(resolved_at=now)
+                    .execution_options(synchronize_session=False)
+                )
+            session.add(AuditLog(
+                user_id=None, action="move_to_open_address", entity="hotel_source",
+                entity_id=str(source.id), before=before, after={"url": new_url}, at=now,
+            ))
+        logger.info("moved_to_open_address", url=new_url[:200])
+        return new_url
+    except Exception as exc:  # noqa: BLE001 - the refusal is recorded instead
+        logger.warning("open_address_move_failed", error=str(exc)[:200])
+        return None
+
+
 def _handle_failure(
     task,
     error: FetchError,
@@ -895,6 +958,25 @@ def _handle_failure(
     if error.error_class == ErrorClass.RATE_LIMITED:
         penalise_source(payload["source_id"])
         pace_refused(payload["source_id"])
+
+    # A CLOSED ADDRESS WITH AN OPEN ONE BESIDE IT IS MOVED, NOT PAUSED. See
+    # adapters/open_address.py: on 28 Nov 2026 Agoda closed /accom/property
+    # and every Agoda listing sat paused for two days, though each property's
+    # own page was open the whole time. Not recorded as an error: nothing was
+    # asked of the site, and the address that was refused is no longer ours.
+    if error.error_class == ErrorClass.ROBOTS_DISALLOWED:
+        moved_to = _move_to_open_address(payload, now, logger)
+        if moved_to:
+            with sync_session() as session:
+                _update_check_run(
+                    session, check_run_id,
+                    status=CheckRunStatus.FAILED, finished_at=now,
+                    duration_ms=int((now - started).total_seconds() * 1000),
+                    error_summary=(f"robots.txt closed the old address; moved to "
+                                   f"{moved_to[:400]} and checking again."),
+                )
+            return {"status": "failed", "check_run_id": check_run_id,
+                    "error_class": str(error.error_class), "moved_to": moved_to}
 
     with sync_session() as session:
         monitoring.record_error(
