@@ -228,3 +228,31 @@ def test_no_channel_means_the_bundled_chromium():
 
     assert playwright_base._visitor_chrome_executable("", _PW) == "/bundled/chromium"
 
+
+
+def test_a_direct_window_beside_a_proxied_one_skips_the_proxy(started, monkeypatch):
+    """Goibibo refused WARP's address; the second window goes out on our own."""
+    from pydantic import SecretStr
+
+    from app.config import get_settings
+
+    pool, _, processes = started
+    settings = get_settings().model_copy(
+        update={"browser_visitor_proxy": SecretStr("socks5://warp:40000")})
+    monkeypatch.setattr(playwright_base, "get_settings", lambda: settings)
+
+    with pool.context(locale="en-IN", timezone="Asia/Kolkata", as_visitor=True):
+        pass
+    with pool.context(locale="en-IN", timezone="Asia/Kolkata", as_visitor=True, direct=True):
+        pass
+    with pool.context(locale="en-IN", timezone="Asia/Kolkata", as_visitor=True, direct=True):
+        pass
+
+    assert len(processes) == 2
+    assert any(a.startswith("--proxy-server=") for a in processes[0].args)
+    assert not any(a.startswith("--proxy-server=") for a in processes[1].args)
+
+    pool.close()
+    assert all(p.terminated for p in processes)
+    assert pool._local.visitor_profile is None
+    assert pool._local.visitor_profile_direct is None

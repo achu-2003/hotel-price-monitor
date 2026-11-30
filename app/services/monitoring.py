@@ -84,6 +84,11 @@ def needs_a_person(error: MonitoringError, target: MonitorTarget | None, now: da
     return now - baseline > patience
 
 
+#: How long a source in deliberate back-off may go without a success before it
+#: is put under "Gone quiet" anyway; see :func:`gone_quiet`.
+PACED_PATIENCE = timedelta(hours=12)
+
+
 def gone_quiet(target: MonitorTarget, now: datetime, *, source_paced: bool) -> bool:
     """Whether a stale target belongs under "Gone quiet" on Attention.
 
@@ -97,8 +102,19 @@ def gone_quiet(target: MonitorTarget, now: datetime, *, source_paced: bool) -> b
     nobody could act on while the back-off was already handling it. A stopped
     scheduler -- the fault this list exists to catch -- never paces a source, so
     it still shows.
+
+    BUT ONLY FOR SO LONG. The back-off is self-healing only if it heals. From
+    28 Nov 2026 Goibibo refused every read for three days, the back-off kept
+    all three hotels off this list the whole time, and Attention said "Nothing
+    needs you" while Repricing went on following three-day-old Goibibo prices.
+    Past ``PACED_PATIENCE`` without a success, a paced target is shown too.
     """
-    return target.is_stale(now) and not source_paced
+    if not target.is_stale(now):
+        return False
+    if not source_paced:
+        return True
+    baseline = target.last_success_at or target.created_at
+    return baseline is None or now - baseline > PACED_PATIENCE
 
 
 @dataclass(frozen=True, slots=True)

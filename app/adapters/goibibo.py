@@ -112,10 +112,38 @@ class GoibiboAdapter(PlaywrightOtaAdapter):
         log.info("ota_fetch", hotel=context.hotel_name,
                  hotel_source_id=context.hotel_source_id,
                  check_in=context.check_in.isoformat())
+
+        # BOTH WAYS OUT, THE ONE THAT LAST WORKED FIRST. On 30 Nov 2026 the
+        # page Goibibo served the server through WARP said, in its own data,
+        # ``"bot_detected":true, "client_ip_address":"104.28.193.169"`` -- the
+        # WARP address -- and no Goibibo price had arrived since WARP went in
+        # on 28 Nov, while the server's own address had got through now and
+        # then before it (ASG, 13 rooms, three times on 27 Nov). Neither is
+        # reliable and they fail independently, since Goibibo scores each
+        # address on its own. So a refusal on one is followed by one look
+        # through the other, and the one that is served goes first next time.
+        # With no proxy set there is only one route and nothing changes.
+        refused: RateLimitedError | None = None
+        for direct in _routes():
+            try:
+                result = self._read(context, url, config, direct=direct)
+            except RateLimitedError as exc:
+                log.info("goibibo_route_refused", hotel=context.hotel_name,
+                         route=_route_name(direct))
+                refused = exc
+                continue
+            _remember_route(direct)
+            return result
+        assert refused is not None
+        raise refused
+
+    def _read(self, context: FetchContext, url: str, config: dict, *,
+              direct: bool) -> FetchResult:
+        """One page load by one route: rooms, a real sold-out night, or a refusal."""
         started = time.monotonic()
         with open_page(url, locale=context.locale, timezone=context.timezone,
                        artifact_label=f"hs{context.hotel_source_id}",
-                       as_visitor=True) as fetch:
+                       as_visitor=True, direct=direct) as fetch:
             payload = _wait_for_rooms(fetch, int(config.get("wait_timeout_ms", _WAIT_MS)))
             says_sold_out = _page_says_sold_out(fetch)
 
@@ -145,7 +173,8 @@ class GoibiboAdapter(PlaywrightOtaAdapter):
                     raise RateLimitedError(
                         f"Goibibo sent no room list for {context.hotel_name} on "
                         f"{context.check_in.isoformat()}. That is how it slows a "
-                        f"visitor down, not a sold-out night; backing off.",
+                        f"visitor down, not a sold-out night; backing off"
+                        f"{_route_note(direct)}.",
                         retry_after_seconds=_BACK_OFF_SECONDS,
                         context={"url": url, "room_list_seen": payload is not None},
                     )
@@ -159,6 +188,51 @@ class GoibiboAdapter(PlaywrightOtaAdapter):
             duration_ms=int((time.monotonic() - started) * 1000),
             source_url=url,
         )
+
+
+#: Where the route Goibibo last served is remembered, across workers.
+_ROUTE_KEY = "goibibo:route_served"
+
+
+def _proxy_set() -> bool:
+    secret = get_settings().browser_visitor_proxy
+    return bool(secret and secret.get_secret_value().strip())
+
+
+def _route_name(direct: bool) -> str:
+    return "own address" if direct or not _proxy_set() else "proxy"
+
+
+def _route_note(direct: bool) -> str:
+    return f" (read via the {_route_name(direct)})" if _proxy_set() else ""
+
+
+def _routes() -> list[bool]:
+    """``direct`` flags to try, in order. One route when no proxy is set."""
+    if not _proxy_set():
+        return [False]
+    last = None
+    cache = _cache_or_none()
+    if cache is not None:
+        try:
+            last = cache.get(_ROUTE_KEY)
+        except Exception:  # noqa: BLE001 - a guess at the order, nothing more
+            last = None
+    if isinstance(last, bytes):
+        last = last.decode()
+    return [True, False] if last == "direct" else [False, True]
+
+
+def _remember_route(direct: bool) -> None:
+    if not _proxy_set():
+        return
+    cache = _cache_or_none()
+    if cache is None:
+        return
+    try:
+        cache.setex(_ROUTE_KEY, 7 * 24 * 3600, "direct" if direct else "proxy")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _wait_for_rooms(fetch: BrowserFetch, timeout_ms: int) -> Any | None:

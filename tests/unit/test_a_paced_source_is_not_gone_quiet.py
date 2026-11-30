@@ -42,3 +42,18 @@ def test_a_stale_target_whose_source_is_paced_is_not():
 def test_a_fresh_target_is_never_gone_quiet_paced_or_not():
     assert not gone_quiet(target(last_success_minutes_ago=5), NOW, source_paced=False)
     assert not gone_quiet(target(last_success_minutes_ago=5), NOW, source_paced=True)
+
+
+def test_a_paced_source_silent_for_half_a_day_is_gone_quiet_after_all():
+    """28 Nov to 30 Nov 2026: Goibibo refused every read for three days and
+    Attention said "Nothing needs you" the whole time. Back-off that has not
+    healed in twelve hours is not handling it."""
+    assert gone_quiet(target(last_success_minutes_ago=13 * 60), NOW, source_paced=True)
+    assert gone_quiet(target(last_success_minutes_ago=3 * 24 * 60), NOW, source_paced=True)
+    assert not gone_quiet(target(last_success_minutes_ago=11 * 60), NOW, source_paced=True)
+
+
+def test_a_paced_target_that_never_succeeded_is_measured_from_creation():
+    ns = target(last_success_minutes_ago=0, created_minutes_ago=24 * 60)
+    ns.last_success_at = None
+    assert gone_quiet(ns, NOW, source_paced=True)

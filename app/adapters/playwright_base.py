@@ -264,6 +264,11 @@ def _visitor_chrome_executable(channel: str, playwright) -> str:
     )
 
 
+#: Attribute suffix of the visitor Chrome that skips the proxy (see
+#: ``BrowserPool._ensure_visitor_browser``).
+_DIRECT_SLOT = "_direct"
+
+
 def _visitor_proxy() -> visitor_proxy.VisitorProxy | None:
     """The proxy visitor sites are read through, or None for straight out."""
     secret = get_settings().browser_visitor_proxy
@@ -382,8 +387,14 @@ class BrowserPool:
         )
         return self._local.browser
 
-    def _ensure_visitor_browser(self, locale: str, timezone: str) -> Browser:
+    def _ensure_visitor_browser(self, locale: str, timezone: str,
+                                *, direct: bool = False) -> Browser:
         """The installed Chrome, for ``as_visitor`` contexts. One per thread too.
+
+        ``direct`` asks for a Chrome that goes out on this machine's own
+        address even though a proxy is set: a second window, kept beside the
+        proxied one, because the proxy is a flag on the process. Without a
+        proxy there is only one route, and ``direct`` is that one.
 
         A second browser rather than a flag on the first, because the two
         cannot be one process: the scraper's is headless Chromium, this one is
@@ -395,12 +406,16 @@ class BrowserPool:
         fetch sets them for the browser's lifetime. Every hotel pins the same
         pair today.
         """
-        browser = getattr(self._local, "visitor_browser", None)
+        proxy = _visitor_proxy()
+        slot = _DIRECT_SLOT if (direct and proxy is not None) else ""
+        if slot:
+            proxy = None
+        browser = getattr(self._local, f"visitor_browser{slot}", None)
         if browser is not None and browser.is_connected():
             return browser
         # A browser that disconnected took nothing with it: the Chrome it was
         # attached to may still be running, and is ended before another starts.
-        self._stop_visitor_chrome()
+        self._stop_visitor_chrome(slot)
 
         settings = get_settings()
         if self._playwright is None:
@@ -446,7 +461,6 @@ class BrowserPool:
         # A PROXY, WHEN THIS MACHINE'S OWN ADDRESS IS THE ONE REFUSED. Given as
         # Chrome's own flag rather than a context's proxy=, which would make
         # the context something other than plain; see adapters/visitor_proxy.
-        proxy = _visitor_proxy()
         if proxy is not None:
             args.append(visitor_proxy.chrome_argument(proxy))
         if settings.browser_visitor_headless:
@@ -464,33 +478,40 @@ class BrowserPool:
             stderr=subprocess.DEVNULL,
             **_die_with_parent(),
         )
-        self._local.visitor_process = process
-        self._local.visitor_profile = profile
+        setattr(self._local, f"visitor_process{slot}", process)
+        setattr(self._local, f"visitor_profile{slot}", profile)
         try:
             _wait_for_devtools(port, process)
-            self._local.visitor_browser = self._local.playwright.chromium.connect_over_cdp(
+            browser = self._local.playwright.chromium.connect_over_cdp(
                 f"http://127.0.0.1:{port}"
             )
+            setattr(self._local, f"visitor_browser{slot}", browser)
         except Exception:
-            self._stop_visitor_chrome()
+            self._stop_visitor_chrome(slot)
             raise
-        log.info("visitor_chrome_started", pid=process.pid, port=port)
-        return self._local.visitor_browser
+        log.info("visitor_chrome_started", pid=process.pid, port=port,
+                 route="direct" if slot else ("proxy" if proxy else "own address"))
+        return browser
 
-    def _stop_visitor_chrome(self) -> None:
-        """End the Chrome this thread started, and delete its throwaway profile."""
-        process = getattr(self._local, "visitor_process", None)
-        if process is not None and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-        self._local.visitor_process = None
-        profile = getattr(self._local, "visitor_profile", None)
-        if profile:
-            shutil.rmtree(profile, ignore_errors=True)
-        self._local.visitor_profile = None
+    def _stop_visitor_chrome(self, slot: str | None = None) -> None:
+        """End a Chrome this thread started, and delete its throwaway profile.
+
+        ``slot`` names one window ("" the default, ``_DIRECT_SLOT`` the direct
+        one beside a proxy); ``None`` ends both.
+        """
+        for each in (("", _DIRECT_SLOT) if slot is None else (slot,)):
+            process = getattr(self._local, f"visitor_process{each}", None)
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+            setattr(self._local, f"visitor_process{each}", None)
+            profile = getattr(self._local, f"visitor_profile{each}", None)
+            if profile:
+                shutil.rmtree(profile, ignore_errors=True)
+            setattr(self._local, f"visitor_profile{each}", None)
 
     @contextmanager
     def context(
@@ -500,6 +521,7 @@ class BrowserPool:
         timezone: str,
         as_person: bool = False,
         as_visitor: bool = False,
+        direct: bool = False,
         storage_state: dict | None = None,
     ) -> Generator[BrowserContext, None, None]:
         """A fresh context. ``as_person`` makes it look like an ordinary browser.
@@ -527,7 +549,7 @@ class BrowserPool:
             # first two are set on the Chrome itself (_ensure_visitor_browser).
             # On 5 Nov 2026 the plain context of an attached Chrome is what was
             # served; given all three overrides it was refused both times.
-            ctx = self._ensure_visitor_browser(locale, timezone).new_context(
+            ctx = self._ensure_visitor_browser(locale, timezone, direct=direct).new_context(
                 storage_state=storage_state,
             )
         else:
@@ -564,7 +586,7 @@ class BrowserPool:
         thread's browser from here would be the very cross-thread access this
         design exists to avoid.
         """
-        for attr in ("browser", "visitor_browser"):
+        for attr in ("browser", "visitor_browser", f"visitor_browser{_DIRECT_SLOT}"):
             try:
                 browser = getattr(self._local, attr, None)
                 if browser is not None:
@@ -617,6 +639,7 @@ def open_page(
     artifact_label: str = "fetch",
     as_person: bool = False,
     as_visitor: bool = False,
+    direct: bool = False,
     storage_state: dict | None = None,
 ) -> Generator[BrowserFetch, None, None]:
     """Open ``url`` in a fresh, pinned context and hand back the page.
@@ -630,7 +653,7 @@ def open_page(
 
     with browser_pool.context(
         locale=locale, timezone=timezone, as_person=as_person, as_visitor=as_visitor,
-        storage_state=storage_state,
+        direct=direct, storage_state=storage_state,
     ) as ctx:
         page = ctx.new_page()
         captured: list[CapturedResponse] = []
@@ -684,7 +707,7 @@ def open_page(
             # "net::ERR_TUNNEL_CONNECTION_FAILED at https://www.goibibo.com/..."
             # it reads as Goibibo being down, and the one thing that fixes it
             # -- a lapsed proxy subscription -- is never looked at.
-            if as_visitor and any(
+            if as_visitor and not direct and any(
                 marker in message for marker in visitor_proxy.PROXY_NET_ERRORS
             ):
                 proxy = _visitor_proxy()
