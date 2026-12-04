@@ -64,6 +64,7 @@ from app.config import get_settings
 from app.core.errors import (
     AdapterConfigError,
     HttpStatusError,
+    PageNotFoundError,
     SchemaDriftError,
 )
 from app.core.logging import get_logger
@@ -378,6 +379,10 @@ class PlaywrightDirectSiteAdapter:
                     page_text_chars=len(body),
                 )
                 return [], True
+            # A JSON-configured source lands here whenever its payload was not
+            # seen -- and a "page not found" screen sends no payload. Asked
+            # before blaming the config, like the sold-out phrase above.
+            _raise_if_not_found(fetch, body, context)
 
             raise AdapterConfigError(
                 "DOM extraction needs room_card plus selectors.room_name and "
@@ -419,6 +424,7 @@ class PlaywrightDirectSiteAdapter:
             # our selectors. Both of these raise TRANSIENT classes, which is
             # what keeps them out of rediscovery.REPAIRABLE and stops a bad
             # minute at the source from spending a repair attempt.
+            _raise_if_not_found(fetch, body, context, selector=card_selector)
             status = _served_an_error_page(body)
             if status is not None:
                 log.info("error_page_served", hotel=context.hotel_name,
@@ -932,6 +938,51 @@ def _served_an_error_page(body: str) -> int | None:
     """
     found = _ERROR_CODE.search(body)
     return int(found.group(1)) if found else None
+
+
+#: How a "no such page" screen titles itself when the status code does not say
+#: so. Agoda's reads "404"; anchored, so a hotel page that merely mentions an
+#: error somewhere cannot match.
+_NOT_FOUND_TITLE = re.compile(r"^\s*(?:404\b|410\b|page not found)", re.IGNORECASE)
+
+
+def _page_not_found(fetch: BrowserFetch) -> int | None:
+    """The 404/410 the site gave instead of the hotel's page, or None.
+
+    Read from the response status first, and from the document title when a
+    site serves its not-found screen with a 200. Only ever asked once nothing
+    has been read off the page, so a real hotel page is never second-guessed.
+    """
+    status = getattr(fetch, "status", None)
+    if status in (404, 410):
+        return status
+    try:
+        title = fetch.page.title() or ""
+    except (PlaywrightError, AttributeError):
+        return None
+    match = _NOT_FOUND_TITLE.match(title)
+    if not match:
+        return None
+    return 410 if match.group(0).strip().startswith("410") else 404
+
+
+def _raise_if_not_found(fetch: BrowserFetch, body: str, context: FetchContext,
+                        *, selector: str | None = None) -> None:
+    """Raise PageNotFoundError when the site said this page does not exist."""
+    status = _page_not_found(fetch)
+    if status is None:
+        return
+    log.info("page_not_found_served", hotel=context.hotel_name, status_code=status,
+             page_text_chars=len(body))
+    raise PageNotFoundError(
+        f"The site answered {status} (page not found) instead of the hotel's "
+        f"page. Nothing was read, so this says nothing about the selectors. "
+        f"It clears on the next good read; if it does not, the hotel's address "
+        f"on this site has changed.",
+        status_code=status,
+        context={"hotel": context.hotel_name, "page_text_chars": len(body),
+                 **({"selector": selector} if selector else {})},
+    )
 
 
 def _page_says_sold_out(page, config: dict, wait_ms: int = 0) -> tuple[bool, str]:

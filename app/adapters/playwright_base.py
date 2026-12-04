@@ -106,6 +106,11 @@ class BrowserFetch:
 
     page: Page
     json_responses: list[CapturedResponse] = field(default_factory=list)
+    #: The HTTP status of the page itself, when the navigation reported one.
+    #: Kept so a parse that finds nothing can tell "the site said this page
+    #: does not exist" from "our selectors are wrong" -- see
+    #: ``playwright_direct_site._page_not_found``.
+    status: int | None = None
 
     def find_json(self, *url_fragments: str) -> Any | None:
         """The last JSON response whose URL contains any fragment.
@@ -731,7 +736,8 @@ def open_page(
             )
 
         try:
-            yield BrowserFetch(page=page, json_responses=captured)
+            yield BrowserFetch(page=page, json_responses=captured,
+                               status=getattr(response, "status", None))
         except Exception as exc:
             shot, html = save_artifacts(page, f"error-{artifact_label}")
             # The paths go ONTO the error, not only into the log.

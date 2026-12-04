@@ -509,26 +509,46 @@ def record_error(
     context = scrub(dict(error.context or {}))
     now = now or datetime.now(UTC)
 
-    # ONE ROW PER TARGET FOR A REPEATING TRANSIENT ERROR. On 13 Nov 2026
+    # ONE ROW PER TARGET FOR A REPEATING ERROR. On 13 Nov 2026
     # Goibibo refused three hotels every fifteen minutes from 08:30 and
     # Attention grew a fresh row for each refusal: eighteen items saying one
     # thing. A repeat of an open transient error of the same class on the same
     # target now updates that row -- latest message and evidence, a count in
     # ``retry_count``, the first sighting kept in ``context["first_seen_at"]``.
-    # The next success resolves it exactly as before (record_success). Errors
-    # a person must act on are still one row each: every one is news.
-    if error.is_transient and target_id is not None:
-        open_row = session.execute(
+    # The next success resolves it exactly as before (record_success).
+    #
+    # AND FOR AN ERROR A PERSON MUST ACT ON, TOO. These were one row each on
+    # the theory that every one is news, and the first one is. The forty-first
+    # is not: from 2 Dec 2026 Booking.com's page for Ananthyam failed every
+    # check, the paused target's hourly probe failed again each time, and
+    # Attention filled with forty-one identical drift rows, burying the five
+    # other errors that were. A person acts on the fault, once; the count
+    # says how long it has gone on. Whatever closes the row -- Resolve, a
+    # repair, a success -- closes the fault, and a recurrence after that
+    # opens a fresh row, which IS news.
+    #
+    # Same target, same class, same transience -- and the same KIND of drift:
+    # the collapsed-offers alert is filed as drift too, but it is raised on a
+    # successful read and survives the next success (record_success), so it
+    # must never absorb, or be absorbed by, a "nothing matched" row.
+    if target_id is not None:
+        candidates = session.execute(
             select(MonitoringError)
             .where(
                 MonitoringError.monitor_target_id == target_id,
                 MonitoringError.error_class == error.error_class,
-                MonitoringError.is_transient.is_(True),
+                MonitoringError.is_transient.is_(error.is_transient),
                 MonitoringError.resolved_at.is_(None),
             )
             .order_by(MonitoringError.occurred_at.desc())
-            .limit(1)
-        ).scalar_one_or_none()
+            .limit(5)
+        ).scalars().all()
+        collapsed = "names_seen" in context
+        open_row = next(
+            (row for row in candidates
+             if ("names_seen" in (row.context or {})) == collapsed),
+            None,
+        )
         if open_row is not None:
             first_seen = (open_row.context or {}).get("first_seen_at") \
                 or open_row.occurred_at.isoformat()

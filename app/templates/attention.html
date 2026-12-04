@@ -192,7 +192,16 @@
     <tbody>
       {% for error, hotel_name, source_name in errors %}
       <tr>
-        <td class="nowrap muted">{{ error.occurred_at|localtime('%d %b %H:%M') }}</td>
+        <td class="nowrap muted">
+          {{ error.occurred_at|localtime('%d %b %H:%M') }}
+          {# One row per fault, however often it recurs (record_error): the
+             count is how long it has gone on. #}
+          {% if error.retry_count %}
+          <br><span class="error-repeats">{{ error.retry_count + 1 }}× since
+            {{ (error.context.first_seen_at|localtime('%d %b %H:%M'))
+               if (error.context or {}).get('first_seen_at') else 'first sighting' }}</span>
+          {% endif %}
+        </td>
         <td>{{ hotel_name or '—' }}</td>
         <td>{{ source_name or '—' }}</td>
         <td><span class="pill pill-{{ 'warn' if error.is_transient else 'stop' }}">{{ error.error_class.value }}</span></td>

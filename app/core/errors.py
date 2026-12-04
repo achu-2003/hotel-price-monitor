@@ -69,6 +69,26 @@ class HttpStatusError(FetchError):
         self.context["status_code"] = status_code
 
 
+class PageNotFoundError(HttpStatusError):
+    """The site answered "no such page" (404/410) instead of the hotel's page.
+
+    NOT DRIFT AND NOT CONFIG. On 3 Dec 2026 Agoda answered three hotels' pages
+    with its "Sorry! We looked everywhere, but couldn't find the page" screen
+    and each was filed as ``adapter_config`` -- "run probe_site.py" -- a class
+    no success ever clears. All three read normally on the next check, and the
+    five rows sat on Attention for a day over targets that were fine.
+
+    Transient, so the next good read resolves it and Attention shows it only
+    once two intervals pass without one -- which is exactly when a page that
+    has really gone needs a person. NOT retried on the spot: a page that does
+    not exist will not exist ninety seconds later either, and asking three
+    times is load on a site for nothing. The next scheduled check is the retry.
+    Not repairable either: rediscovery against a 404 page has nothing to learn.
+    """
+
+    max_retries = 0
+
+
 class RateLimitedError(FetchError):
     """429. Honour Retry-After and halve this source's budget for an hour."""
 

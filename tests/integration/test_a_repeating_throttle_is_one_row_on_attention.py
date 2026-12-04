@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 
-from app.core.errors import BlockedError, ErrorClass, RateLimitedError
+from app.core.errors import BlockedError, ErrorClass, RateLimitedError, SchemaDriftError
 from app.db.models import MonitoringError
 from app.services import monitoring
 
@@ -61,13 +61,51 @@ def test_the_next_success_still_clears_it_and_a_new_throttle_opens_a_new_row(ses
     assert len(rows) == 1 and rows[0].retry_count == 0
 
 
-def test_an_error_that_needs_a_person_is_still_one_row_each(session, hotel_fixture):
+def test_a_repeating_error_that_needs_a_person_is_one_row_too(session, hotel_fixture):
+    """2-4 Dec 2026: Booking.com's page for Ananthyam failed every check and
+    Attention grew forty-one identical drift rows. One fault, one row."""
     target = hotel_fixture["target"]
     now = datetime.now(UTC)
-    for i in range(2):
+    for i in range(3):
         monitoring.record_error(session, error=BlockedError("bot wall"), hotel_id=None,
                                 source_id=None, target_id=target.id, check_run_id=None,
                                 now=now + timedelta(minutes=i))
     session.flush()
     rows = [r for r in _open_rows(session, target) if r.error_class == ErrorClass.BLOCKED]
+    assert len(rows) == 1
+    assert rows[0].retry_count == 2
+    assert datetime.fromisoformat(rows[0].context["first_seen_at"]) == now
+
+
+def test_once_resolved_a_recurrence_is_a_new_row(session, hotel_fixture):
+    target = hotel_fixture["target"]
+    now = datetime.now(UTC)
+    first = monitoring.record_error(session, error=BlockedError("bot wall"), hotel_id=None,
+                                    source_id=None, target_id=target.id, check_run_id=None,
+                                    now=now)
+    session.flush()
+    first.resolved_at = now + timedelta(minutes=1)
+    monitoring.record_error(session, error=BlockedError("bot wall"), hotel_id=None,
+                            source_id=None, target_id=target.id, check_run_id=None,
+                            now=now + timedelta(minutes=2))
+    session.flush()
+    rows = [r for r in _open_rows(session, target) if r.error_class == ErrorClass.BLOCKED]
+    assert len(rows) == 1 and rows[0].id != first.id and rows[0].retry_count == 0
+
+
+def test_the_collapsed_offers_alert_is_never_merged_with_nothing_matched(session, hotel_fixture):
+    """Both are drift, but one survives the next success and one does not."""
+    target = hotel_fixture["target"]
+    now = datetime.now(UTC)
+    monitoring.record_error(session, error=SchemaDriftError("nothing matched"), hotel_id=None,
+                            source_id=None, target_id=target.id, check_run_id=None, now=now)
+    monitoring.record_error(
+        session,
+        error=SchemaDriftError("six rooms became one", context={"names_seen": ["King Size Bed"]}),
+        hotel_id=None, source_id=None, target_id=target.id, check_run_id=None,
+        now=now + timedelta(minutes=1),
+    )
+    session.flush()
+    rows = [r for r in _open_rows(session, target)
+            if r.error_class == ErrorClass.PARSE_SCHEMA_DRIFT]
     assert len(rows) == 2

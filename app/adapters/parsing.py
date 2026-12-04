@@ -76,7 +76,21 @@ _SOLD_OUT_MARKERS = (
     "no room available", "rooms are not available", "not available for",
     "no availability", "not currently available", "no longer available",
     "fully booked", "houseful", "no vacancies",
+    # A property closed to bookings on the site. Booking.com prints "We're
+    # sorry, but this property isn't taking reservations on our site right
+    # now" -- under its own string key ``copy_fd_sold_out`` -- and from 2 Dec
+    # 2026 Ananthyam's page said nothing else. It was filed as "almost
+    # certainly a redesign" on every check, forty-one rows on Attention and a
+    # paused target, over a page that was answering the question exactly.
+    # "isn't" is matched with a straight apostrophe; looks_sold_out folds the
+    # curly one Booking.com actually uses.
+    "isn't taking reservations", "not taking reservations",
+    "isn't accepting reservations", "not accepting reservations",
 )
+
+#: Typographic apostrophes folded to "'" before matching, so a phrase is not
+#: missed for the quote mark a site's copywriters chose.
+_APOSTROPHES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'"})
 
 # Plenty of booking pages say in words which side of the tax their headline
 # number sits on -- "Room Rates Exclusive of Tax Rs 3,200.00" is a real
@@ -155,7 +169,7 @@ def looks_sold_out(text: str) -> bool:
     Used to distinguish "the hotel says no rooms" (a business fact worth
     recording) from "we found nothing" (a bug worth alerting on).
     """
-    lowered = " ".join(text.lower().split())
+    lowered = " ".join(text.lower().translate(_APOSTROPHES).split())
     return any(marker in lowered for marker in _SOLD_OUT_MARKERS)
 
 
@@ -166,7 +180,7 @@ def card_looks_sold_out(card_text: str) -> bool:
     on a card whose price parsed -- see :data:`_CARD_SOLD_OUT_MARKERS` for
     what each of those conditions is holding back.
     """
-    lowered = " ".join((card_text or "").lower().split())
+    lowered = " ".join((card_text or "").lower().translate(_APOSTROPHES).split())
     return any(marker in lowered for marker in _CARD_SOLD_OUT_MARKERS)
 
 
