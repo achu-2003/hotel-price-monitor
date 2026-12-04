@@ -20,7 +20,7 @@ the two entry points.
 """
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from io import BytesIO
@@ -252,49 +252,23 @@ def _redirect_to_login(request: Request) -> RedirectResponse:
 
 
 async def _render(
-    request: Request, user: User, session, template: str, **context
+    request: Request, user: User, session, template: str, *,
+    attention_lists: AttentionLists | None = None, **context
 ) -> HTMLResponse:
     """Render a page, with the "needs attention" count every screen shows.
 
     Computed centrally rather than per route: a nav badge that some pages
     forget to populate is worse than none, because it silently reads zero.
-    Four cheap counts, and they are the only things that ever require a human.
+
+    The counts are the LENGTHS OF THE LISTS the Attention page draws, built by
+    the one function that builds them (``_attention_lists``), not a second set
+    of queries that mirror them. Two copies of a rule drift: this one's did, and
+    the badge counted a paused target twice. The Attention page passes the
+    lists it already built, so it does not build them twice.
     """
-    now = datetime.now(UTC)
-    # Scoped like every page it appears on. A badge counting the whole
-    # deployment would send someone to an Attention page that then showed
-    # them nothing -- a permanent unread marker they have no way to clear.
-    mine = owned_hotel_ids(user)
-    target_rows = (
-        await session.execute(
-            select(MonitorTarget, HotelSource.source_id)
-            .join(HotelSource, MonitorTarget.hotel_source_id == HotelSource.id)
-            .where(MonitorTarget.is_enabled.is_(True), HotelSource.hotel_id.in_(mine))
-        )
-    ).all()
-    # A source we are deliberately pacing after a refusal is not "gone quiet".
-    # Checked only for targets already stale -- a healthy board asks Redis
-    # nothing -- so the common page render pays for this nowhere.
-    paced = _paced_sources(target_rows, now)
-    attention = {
-        # Counted by the same rule the Attention page lists by, so the badge
-        # never promises a row the page then hides.
-        "errors": sum(
-            1 for error, target in await _open_errors(session, mine)
-            if monitoring_service.needs_a_person(error, target, now)
-        ),
-        "unmatched": await session.scalar(
-            select(func.count(UnmatchedOffer.id))
-            .join(HotelSource, UnmatchedOffer.hotel_source_id == HotelSource.id)
-            .where(UnmatchedOffer.resolved_at.is_(None), HotelSource.hotel_id.in_(mine))
-        ) or 0,
-        "stale": sum(
-            1 for t, sid in target_rows
-            if monitoring_service.gone_quiet(t, now, source_paced=sid in paced)
-        ),
-        "paused": sum(1 for t, _ in target_rows if t.circuit_state != CircuitState.CLOSED),
-    }
-    attention["total"] = sum(attention.values())
+    if attention_lists is None:
+        attention_lists = await _attention_lists(session, user, datetime.now(UTC))
+    attention = attention_lists.counts()
 
     return templates.TemplateResponse(
         request=request,
@@ -2556,7 +2530,74 @@ def _popup_payload(change, hotel_name, room_name, check_in, check_out) -> dict:
 
 
 # -- attention -------------------------------------------------------
-def _paced_sources(target_rows, now: datetime) -> set[int]:
+@dataclass(frozen=True, slots=True)
+class WatchedTarget:
+    """A target the dispatcher actually fetches, with what a row needs to name it.
+
+    The site's name travels with the hotel's: a hotel is watched on several
+    sites, and "Sterling went quiet" does not say whether to look at Goibibo or
+    Booking.com.
+    """
+
+    target: MonitorTarget
+    hotel_id: int
+    hotel_name: str
+    source_id: int
+    source_name: str
+    #: The site is being spaced out after refusing us (see core/ratelimit).
+    #: Only looked up for a stale target; False otherwise.
+    paced: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class AttentionLists:
+    """Everything Attention lists, and so everything the nav badge counts."""
+
+    stale: list[WatchedTarget]
+    paused: list[WatchedTarget]
+    #: (error, hotel name or None, site name or None), newest first.
+    errors: list[tuple]
+    unmatched_total: int
+
+    def counts(self) -> dict[str, int]:
+        counts = {
+            "stale": len(self.stale),
+            "paused": len(self.paused),
+            "errors": len(self.errors),
+            "unmatched": self.unmatched_total,
+        }
+        counts["total"] = sum(counts.values())
+        return counts
+
+
+async def _watched_targets(session, user: User) -> list[WatchedTarget]:
+    """This account's targets that the dispatcher would fetch.
+
+    Exactly the dispatcher's rule (``dispatchable_conditions``), minus the
+    due-time and circuit checks. A target on a deactivated hotel, a switched
+    off source or a manual-entry source is never fetched, so it is never
+    "gone quiet" or "paused" either -- it is off.
+    """
+    rows = (
+        await session.execute(
+            select(MonitorTarget, Hotel.id, Hotel.name, Source.id,
+                   Source.display_name, Source.adapter_key)
+            .join(HotelSource, MonitorTarget.hotel_source_id == HotelSource.id)
+            .join(Hotel, HotelSource.hotel_id == Hotel.id)
+            .join(Source, HotelSource.source_id == Source.id)
+            .where(*monitoring_service.dispatchable_conditions(),
+                   Hotel.owner_user_id == user.id)
+            .order_by(Hotel.name, Source.display_name, MonitorTarget.id)
+        )
+    ).all()
+    return [
+        WatchedTarget(target, hotel_id, hotel_name, source_id, source_name)
+        for target, hotel_id, hotel_name, source_id, source_name, adapter_key in rows
+        if monitoring_service.is_fetched(adapter_key)
+    ]
+
+
+def _paced_sources(watched: list[WatchedTarget], now: datetime) -> set[int]:
     """Source ids we are deliberately spacing out, among the STALE targets.
 
     Only a stale target can land under "Gone quiet", so only a stale target's
@@ -2564,20 +2605,22 @@ def _paced_sources(target_rows, now: datetime) -> set[int]:
     ``pace_gap`` fails open (returns 0) when Redis is unreachable, so a lookup
     that cannot run shows the target as it did before rather than hiding it.
     """
-    stale_sources = {sid for t, sid in target_rows if t.is_stale(now)}
+    stale_sources = {w.source_id for w in watched if w.target.is_stale(now)}
     return {sid for sid in stale_sources if pace_gap(sid) > 0}
 
 
-async def _open_errors(session, hotel_ids, *, with_hotel: bool = False) -> list[tuple]:
-    """Unresolved errors on these hotels, newest first, each with its target.
+async def _open_errors(session, hotel_ids) -> list[tuple]:
+    """Unresolved errors on these hotels, newest first: (error, target, hotel
+    name, site name).
 
     Unattributed errors stay: they name no property, and they are how a
     source that breaks before it resolves to a hotel gets noticed at all.
     """
-    columns = [MonitoringError, MonitorTarget] + ([Hotel.name] if with_hotel else [])
     statement = (
-        select(*columns)
+        select(MonitoringError, MonitorTarget, Hotel.name, Source.display_name)
         .outerjoin(MonitorTarget, MonitoringError.monitor_target_id == MonitorTarget.id)
+        .outerjoin(Hotel, MonitoringError.hotel_id == Hotel.id)
+        .outerjoin(Source, MonitoringError.source_id == Source.id)
         .where(
             MonitoringError.resolved_at.is_(None),
             or_(MonitoringError.hotel_id.is_(None), MonitoringError.hotel_id.in_(hotel_ids)),
@@ -2587,9 +2630,47 @@ async def _open_errors(session, hotel_ids, *, with_hotel: bool = False) -> list[
         # past this is a problem the first five hundred already show.
         .limit(500)
     )
-    if with_hotel:
-        statement = statement.outerjoin(Hotel, MonitoringError.hotel_id == Hotel.id)
     return [tuple(row) for row in (await session.execute(statement)).all()]
+
+
+async def _attention_lists(session, user: User, now: datetime) -> AttentionLists:
+    """Build every Attention list once, by one rule, for page and badge alike."""
+    watched = await _watched_targets(session, user)
+
+    # A source in pace back-off after a refusal is not "gone quiet" for its
+    # first twelve hours: its silence is deliberate and self-healing. A
+    # stopped scheduler is never paced, so it still shows. See gone_quiet.
+    paced = _paced_sources(watched, now)
+    stale = [
+        replace(w, paced=w.source_id in paced) for w in watched
+        if monitoring_service.gone_quiet(w.target, now, source_paced=w.source_id in paced)
+    ]
+    paused = [w for w in watched if w.target.circuit_state != CircuitState.CLOSED]
+
+    watched_ids = {w.target.id for w in watched}
+    errors = [
+        (error, hotel_name, source_name)
+        for error, target, hotel_name, source_name
+        in await _open_errors(session, owned_hotel_ids(user))
+        if monitoring_service.needs_a_person(
+            error, target, now, watched=target is None or target.id in watched_ids,
+        )
+    ]
+
+    unmatched_total = await session.scalar(
+        select(func.count(UnmatchedOffer.id))
+        .join(HotelSource, UnmatchedOffer.hotel_source_id == HotelSource.id)
+        .join(Hotel, HotelSource.hotel_id == Hotel.id)
+        .where(UnmatchedOffer.resolved_at.is_(None), Hotel.owner_user_id == user.id)
+    ) or 0
+
+    return AttentionLists(stale=stale, paused=paused, errors=errors,
+                          unmatched_total=unmatched_total)
+
+
+#: Rows drawn per list. The badge and the headings count everything; a list
+#: past this says how many it is showing.
+ATTENTION_ROWS_SHOWN = 100
 
 
 @router.get("/attention", response_class=HTMLResponse)
@@ -2608,43 +2689,23 @@ async def attention_page(request: Request, user: DashUser, session: DbSession):
         return _redirect_to_login(request)
 
     now = datetime.now(UTC)
-
-    target_rows = (
-        await session.execute(
-            select(MonitorTarget, Hotel.id, Hotel.name, HotelSource.source_id)
-            .join(HotelSource, MonitorTarget.hotel_source_id == HotelSource.id)
-            .join(Hotel, HotelSource.hotel_id == Hotel.id)
-            .where(MonitorTarget.is_enabled.is_(True), Hotel.owner_user_id == user.id)
-        )
-    ).all()
-    # A source in pace back-off after a refusal is not "gone quiet": its silence
-    # is deliberate and self-healing, so it is left off this alarm list (the
-    # throttle lane already owns it). A stopped scheduler is never paced, so it
-    # still shows. Same rule drives the nav badge in ``_render``.
-    paced = _paced_sources([(t, sid) for t, _h, _n, sid in target_rows], now)
-    stale = [
-        (t, hid, name) for t, hid, name, sid in target_rows
-        if monitoring_service.gone_quiet(t, now, source_paced=sid in paced)
-    ]
-    paused = [
-        (t, hid, name) for t, hid, name, sid in target_rows
-        if t.circuit_state != CircuitState.CLOSED
-    ]
+    lists = await _attention_lists(session, user, now)
 
     unmatched = (
         await session.execute(
-            select(UnmatchedOffer, Hotel.id, Hotel.name, RoomType.name)
+            select(UnmatchedOffer, Hotel.id, Hotel.name, RoomType.name, Source.display_name)
             .join(HotelSource, UnmatchedOffer.hotel_source_id == HotelSource.id)
             .join(Hotel, HotelSource.hotel_id == Hotel.id)
+            .join(Source, HotelSource.source_id == Source.id)
             .outerjoin(RoomType, UnmatchedOffer.suggested_room_type_id == RoomType.id)
             .where(UnmatchedOffer.resolved_at.is_(None), Hotel.owner_user_id == user.id)
             .order_by(UnmatchedOffer.occurrence_count.desc())
-            .limit(100)
+            .limit(ATTENTION_ROWS_SHOWN)
         )
     ).all()
 
     rooms_by_hotel: dict[int, list] = {}
-    hotel_ids = {hid for _, hid, _, _ in unmatched}
+    hotel_ids = {hid for _, hid, _, _, _ in unmatched}
     if hotel_ids:
         for room in (
             await session.scalars(
@@ -2655,20 +2716,19 @@ async def attention_page(request: Request, user: DashUser, session: DbSession):
         ).all():
             rooms_by_hotel.setdefault(room.hotel_id, []).append(room)
 
-    errors = [
-        (error, name)
-        for error, target, name in await _open_errors(session, owned_hotel_ids(user), with_hotel=True)
-        if monitoring_service.needs_a_person(error, target, now)
-    ][:100]
-
+    # The chips count every open error, not only the rows drawn, so they
+    # agree with the badge.
     by_class: dict[str, int] = {}
-    for error, _ in errors:
+    for error, _, _ in lists.errors:
         by_class[error.error_class.value] = by_class.get(error.error_class.value, 0) + 1
 
     return await _render(
-        request, user, session, "attention.html",
-        stale=stale, paused=paused, unmatched=unmatched,
-        rooms_by_hotel=rooms_by_hotel, errors=errors, by_class=by_class, now=now,
+        request, user, session, "attention.html", attention_lists=lists,
+        stale=lists.stale, paused=lists.paused,
+        unmatched=unmatched, unmatched_total=lists.unmatched_total,
+        rooms_by_hotel=rooms_by_hotel,
+        errors=lists.errors[:ATTENTION_ROWS_SHOWN], errors_total=len(lists.errors),
+        by_class=by_class, now=now,
     )
 
 

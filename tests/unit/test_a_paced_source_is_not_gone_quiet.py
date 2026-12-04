@@ -12,6 +12,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+from app.db.models import CircuitState
 from app.db.models.monitoring import MonitorTarget
 from app.services.monitoring import gone_quiet
 
@@ -24,6 +25,7 @@ def target(last_success_minutes_ago, interval=30, created_minutes_ago=600):
         interval_minutes=interval,
         last_success_at=NOW - timedelta(minutes=last_success_minutes_ago),
         created_at=NOW - timedelta(minutes=created_minutes_ago),
+        circuit_state=CircuitState.CLOSED,
     )
     ns.is_stale = lambda now: MonitorTarget.is_stale(ns, now)
     return ns

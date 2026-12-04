@@ -168,7 +168,7 @@ def _silence_message(session, stale, now: datetime) -> tuple[str, str]:
     open the dashboard before they know whether to care. Naming the property
     and how long it has been quiet lets them decide from the notification.
     """
-    from app.db.models import Hotel, HotelSource
+    from app.db.models import Hotel, HotelSource, Source
 
     lines = []
     for target in sorted(stale, key=lambda t: t.id):
@@ -178,6 +178,10 @@ def _silence_message(session, stale, now: datetime) -> tuple[str, str]:
             hotel = session.get(Hotel, link.hotel_id)
             if hotel is not None:
                 name = hotel.name
+            # A hotel is watched on several sites; say which one went quiet.
+            source = session.get(Source, link.source_id)
+            if source is not None:
+                name = f"{name} on {source.display_name}"
 
         if target.last_success_at is None:
             age = "never succeeded"

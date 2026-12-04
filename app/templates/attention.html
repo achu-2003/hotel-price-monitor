@@ -29,19 +29,35 @@
 <section>
   <h2>Gone quiet <span class="muted">— no successful check in three intervals</span></h2>
   <p class="muted">
-    These are not erroring. They simply stopped, which means the prices shown
-    elsewhere are stale while looking current.
+    No price has been read from these for three check intervals, so the prices
+    shown elsewhere are stale while looking current. Paused targets are not
+    repeated here; they have their own list below.
   </p>
   <table class="grid">
-    <thead><tr><th>Hotel</th><th class="num">Interval</th><th>Last success</th><th></th></tr></thead>
+    <thead><tr><th>Hotel</th><th>Site</th><th class="num">Interval</th><th>Last success</th><th>Why</th><th></th></tr></thead>
     <tbody>
-      {% for target, hotel_id, hotel_name in stale %}
+      {% for row in stale %}
+      {% set target = row.target %}
       <tr class="row-alarm">
-        <td><a href="/hotels/{{ hotel_id }}">{{ hotel_name }}</a></td>
+        <td><a href="/hotels/{{ row.hotel_id }}">{{ row.hotel_name }}</a></td>
+        <td>{{ row.source_name }}</td>
         <td class="num">{{ target.interval_minutes }}m</td>
         <td class="muted">{{ target.last_success_at|localtime('%d %b %H:%M') if target.last_success_at else 'never' }}</td>
         <td>
-          {% if is_admin and target.is_enabled %}
+          {# Two different stories behind the same silence. A paced site is
+             refusing us and being asked one page at a time; it reaches this
+             list only after twelve hours of that, which means the back-off is
+             not healing it. Anything else has stopped with no failure at all. #}
+          {% if row.paced %}
+          <span class="pill pill-warn">site refusing us</span>
+          <span class="muted">— being retried one page at a time, still no price</span>
+          {% else %}
+          <span class="pill pill-stop">stopped</span>
+          <span class="muted">— not failing, not being checked</span>
+          {% endif %}
+        </td>
+        <td>
+          {% if is_admin %}
           <button class="run-now" data-target-id="{{ target.id }}">Run now</button>
           <span class="run-status" data-for="{{ target.id }}"></span>
           {% endif %}
@@ -63,13 +79,15 @@
     unwelcome requests.
   </p>
   <table class="grid">
-    <thead><tr><th>Hotel</th><th>State</th><th>Since</th><th class="num">Failures</th><th></th></tr></thead>
+    <thead><tr><th>Hotel</th><th>Site</th><th>State</th><th>Since</th><th class="num">Failures</th><th></th></tr></thead>
     <tbody>
-      {% for target, hotel_id, hotel_name in paused %}
+      {% for row in paused %}
+      {% set target = row.target %}
       <tr>
-        <td><a href="/hotels/{{ hotel_id }}">{{ hotel_name }}</a></td>
+        <td><a href="/hotels/{{ row.hotel_id }}">{{ row.hotel_name }}</a></td>
+        <td>{{ row.source_name }}</td>
         <td><span class="pill pill-stop">{{ target.circuit_state.value }}</span></td>
-        <td class="muted">{{ target.circuit_opened_at|localtime('%d %b %H:%M') }}</td>
+        <td class="muted">{{ target.circuit_opened_at|localtime('%d %b %H:%M') if target.circuit_opened_at else '—' }}</td>
         <td class="num">{{ target.consecutive_failures }}</td>
         <td>
           {% if is_admin %}
@@ -93,14 +111,18 @@
     which is what a name from a broken selector looks like -- use
     <strong>Not a room</strong> rather than the closest one.
   </p>
+  {% if unmatched_total > unmatched|length %}
+  <p class="muted">Showing the {{ unmatched|length }} seen most often, of {{ unmatched_total }}.</p>
+  {% endif %}
   <table class="grid">
     <thead>
-      <tr><th>Hotel</th><th>Name on the site</th><th class="num">Seen</th><th>Best guess</th><th>Map to</th></tr>
+      <tr><th>Hotel</th><th>Site</th><th>Name on the site</th><th class="num">Seen</th><th>Best guess</th><th>Map to</th></tr>
     </thead>
     <tbody>
-      {% for row, hotel_id, hotel_name, suggested_name in unmatched %}
+      {% for row, hotel_id, hotel_name, suggested_name, source_name in unmatched %}
       <tr>
         <td><a href="/hotels/{{ hotel_id }}">{{ hotel_name }}</a></td>
+        <td>{{ source_name }}</td>
         <td>
           <strong>{{ row.raw_room_name }}</strong>
           <br><code class="muted">{{ row.normalized_name }}</code>
@@ -161,14 +183,18 @@
     {% endfor %}
   </div>
   {% endif %}
+  {% if errors_total > errors|length %}
+  <p class="muted">Showing the newest {{ errors|length }} of {{ errors_total }}.</p>
+  {% endif %}
 
   <table class="grid">
-    <thead><tr><th>When</th><th>Hotel</th><th>Class</th><th>Message</th><th>Evidence</th><th></th></tr></thead>
+    <thead><tr><th>When</th><th>Hotel</th><th>Site</th><th>Class</th><th>Message</th><th>Evidence</th><th></th></tr></thead>
     <tbody>
-      {% for error, hotel_name in errors %}
+      {% for error, hotel_name, source_name in errors %}
       <tr>
         <td class="nowrap muted">{{ error.occurred_at|localtime('%d %b %H:%M') }}</td>
         <td>{{ hotel_name or '—' }}</td>
+        <td>{{ source_name or '—' }}</td>
         <td><span class="pill pill-{{ 'warn' if error.is_transient else 'stop' }}">{{ error.error_class.value }}</span></td>
         <td>
           <button type="button" class="error-expand" aria-expanded="false"
@@ -200,7 +226,7 @@
         The screenshot is the one exception — see the img below.
       #}
       <tr class="error-detail" id="error-detail-{{ error.id }}" hidden>
-        <td colspan="6">
+        <td colspan="7">
           <div class="error-panel">
             <dl class="error-meta">
               <div>

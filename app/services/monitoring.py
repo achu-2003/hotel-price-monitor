@@ -63,7 +63,46 @@ CIRCUIT_COOLDOWN = timedelta(hours=1)
 TRANSIENT_PATIENCE_INTERVALS = 2
 
 
-def needs_a_person(error: MonitoringError, target: MonitorTarget | None, now: datetime) -> bool:
+def dispatchable_conditions() -> tuple:
+    """The WHERE clauses that decide whether the dispatcher fetches a target.
+
+    Shared with Attention, which must judge silence by the same rule: a target
+    whose hotel was deactivated, whose source was switched off or never had its
+    Terms reviewed is never fetched, so its silence is a decision someone made,
+    not a fault. Listing it under "Gone quiet" -- with a Run now button that
+    could not run it -- was an alarm with no cure.
+    """
+    return (
+        MonitorTarget.is_enabled.is_(True),
+        HotelSource.is_active.is_(True),
+        Hotel.is_active.is_(True),
+        Source.is_enabled.is_(True),
+        # The compliance gate from the vetting checklist; see find_due_groups.
+        Source.tos_reviewed_at.is_not(None),
+    )
+
+
+def is_fetched(adapter_key: str) -> bool:
+    """Whether the dispatcher ever loads pages for this adapter.
+
+    A manual-entry source is priced from the dashboard and never fetched, so
+    it has no schedule to fall behind. An adapter key the registry does not
+    know IS counted as fetched: the dispatcher skips it with a warning, and
+    the silence that follows is exactly what "Gone quiet" is for.
+    """
+    try:
+        return registry.queue_for(adapter_key) != "manual"
+    except Exception:  # noqa: BLE001 - unknown key; see the docstring
+        return True
+
+
+def needs_a_person(
+    error: MonitoringError,
+    target: MonitorTarget | None,
+    now: datetime,
+    *,
+    watched: bool = True,
+) -> bool:
     """Whether an open error belongs on Attention yet.
 
     A transient error -- a throttle, a timeout -- is resolved by the next
@@ -74,9 +113,18 @@ def needs_a_person(error: MonitoringError, target: MonitorTarget | None, now: da
     meanwhile. Shown once the target has gone TRANSIENT_PATIENCE_INTERVALS
     without a success; anything a person must act on (a block, drift, a config
     fault) is shown at once, as is an error that names no target.
+
+    ``watched`` is False for a target the dispatcher no longer fetches (see
+    :func:`dispatchable_conditions`). Its transient errors are never answered
+    by a next success -- there is none coming -- so they would sit on
+    Attention forever over a target somebody deliberately stopped. They are
+    left off. An error a person must act on still shows: switching a target
+    off is not the same as reading why it failed.
     """
     if not error.is_transient or target is None:
         return True
+    if not watched:
+        return False
     baseline = target.last_success_at or target.created_at
     if baseline is None:
         return True
@@ -108,7 +156,15 @@ def gone_quiet(target: MonitorTarget, now: datetime, *, source_paced: bool) -> b
     all three hotels off this list the whole time, and Attention said "Nothing
     needs you" while Repricing went on following three-day-old Goibibo prices.
     Past ``PACED_PATIENCE`` without a success, a paced target is shown too.
+
+    A PAUSED TARGET IS NOT GONE QUIET. An open circuit stops the checks, so
+    three intervals later the target was also stale, and Attention listed it
+    twice -- under "Paused", and under "Gone quiet" with the words "these are
+    not erroring" over a target that had failed five times running -- and the
+    badge counted it twice. It has an explanation and its own list.
     """
+    if target.circuit_state != CircuitState.CLOSED:
+        return False
     if not target.is_stale(now):
         return False
     if not source_paced:
@@ -185,14 +241,10 @@ def find_due_groups(session: Session, now: datetime | None = None) -> list[DueGr
         .join(Source, HotelSource.source_id == Source.id)
         .join(Hotel, HotelSource.hotel_id == Hotel.id)
         .where(
-            MonitorTarget.is_enabled.is_(True),
-            HotelSource.is_active.is_(True),
-            Hotel.is_active.is_(True),
-            Source.is_enabled.is_(True),
-            # A source that no human has signed off on is never fetched. This
-            # is the compliance gate from the vetting checklist, enforced in
-            # the query rather than remembered by an operator.
-            Source.tos_reviewed_at.is_not(None),
+            # Enabled all the way up, and a source a human has signed off on
+            # (the compliance gate, enforced in the query rather than
+            # remembered by an operator). Shared with Attention.
+            *dispatchable_conditions(),
             MonitorTarget.next_run_at.is_(None) | (MonitorTarget.next_run_at <= now),
         )
         .with_for_update(of=MonitorTarget, skip_locked=True)
@@ -701,9 +753,17 @@ def stale_targets(session: Session, now: datetime | None = None) -> list[Monitor
     Alerting on silence, not only on errors: the failure mode that actually
     costs money is the one where the dashboard looks fine and the prices are
     simply frozen.
+
+    Only targets the dispatcher actually fetches (``dispatchable_conditions``,
+    ``is_fetched``): a switched-off source or a manual-entry one is silent by
+    decision, and an email about it every day is how the real one gets ignored.
     """
     now = now or datetime.now(UTC)
-    targets = session.execute(
-        select(MonitorTarget).where(MonitorTarget.is_enabled.is_(True))
-    ).scalars().all()
-    return [t for t in targets if t.is_stale(now)]
+    rows = session.execute(
+        select(MonitorTarget, Source.adapter_key)
+        .join(HotelSource, MonitorTarget.hotel_source_id == HotelSource.id)
+        .join(Hotel, HotelSource.hotel_id == Hotel.id)
+        .join(Source, HotelSource.source_id == Source.id)
+        .where(*dispatchable_conditions())
+    ).all()
+    return [t for t, adapter_key in rows if is_fetched(adapter_key) and t.is_stale(now)]

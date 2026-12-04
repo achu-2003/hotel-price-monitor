@@ -257,8 +257,9 @@ class TestSilenceMessage:
         session = FakeSession()
         session.tables["hotel_sources"] = []
         session.get = lambda model, pk: {  # noqa: ARG005
-            "HotelSource": SimpleNamespace(id=1, hotel_id=7),
+            "HotelSource": SimpleNamespace(id=1, hotel_id=7, source_id=3),
             "Hotel": SimpleNamespace(id=7, name="Kurinji Stay Inn"),
+            "Source": SimpleNamespace(id=3, display_name="Goibibo"),
         }.get(model.__name__)
         return session
 
@@ -268,6 +269,13 @@ class TestSilenceMessage:
         subject, body = _silence_message(self._session(), [self._stale()], NOW)
         assert "Kurinji Stay Inn" in body
         assert "target 11" not in body
+
+    def test_it_names_the_site_that_went_quiet(self):
+        """A hotel is watched on several sites; the email says which."""
+        from app.workers.tasks_maintenance import _silence_message
+
+        _, body = _silence_message(self._session(), [self._stale()], NOW)
+        assert "Kurinji Stay Inn on Goibibo" in body
 
     def test_it_says_how_long_it_has_been_quiet(self):
         from app.workers.tasks_maintenance import _silence_message
