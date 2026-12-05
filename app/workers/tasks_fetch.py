@@ -251,7 +251,7 @@ def _run_fetch(
     # A site that has refused us is read one page at a time, with the gap it
     # has taught us (see ``pace_take``). Not yet: recorded as skipped, not
     # failed -- nothing was asked of the site, so no error and no failure.
-    held = pace_take(payload["source_id"])
+    held = pace_take(payload["source_id"], payload["hotel_source_id"])
     if held > 0:
         # In the deployment's own time, as every other time on the dashboard.
         until = (datetime.now(UTC) + timedelta(seconds=held)).astimezone(ZoneInfo(settings.timezone))
@@ -672,7 +672,8 @@ def _ingest(
                 )
 
         monitoring.record_success(session, target_ids, now)
-        pace_succeeded(payload["source_id"], 60.0 / max(1, payload["rate_limit_per_min"]))
+        pace_succeeded(payload["source_id"], 60.0 / max(1, payload["rate_limit_per_min"]),
+                       payload["hotel_source_id"])
         _update_check_run(
             session,
             check_run_id,
@@ -957,7 +958,7 @@ def _handle_failure(
 
     if error.error_class == ErrorClass.RATE_LIMITED:
         penalise_source(payload["source_id"])
-        pace_refused(payload["source_id"])
+        pace_refused(payload["source_id"], payload["hotel_source_id"])
 
     # A CLOSED ADDRESS WITH AN OPEN ONE BESIDE IT IS MOVED, NOT PAUSED. See
     # adapters/open_address.py: on 28 Nov 2026 Agoda closed /accom/property

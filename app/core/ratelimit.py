@@ -137,11 +137,19 @@ def penalise_source(source_id: int, *, seconds: int = 3600) -> None:
 # read one page at a time, with a gap between loads that it teaches us:
 #
 #   * a refusal doubles the gap (at least five minutes, at most two hours);
-#   * every page that comes back shortens it by 15%;
+#   * every page that comes back halves it;
 #   * back down at the source's own budget, the pacing switches itself off.
 #
-# Settles where about one load in five is refused, which is the pace the site
+# Settles where about one load in two is refused, which is the pace the site
 # actually accepts -- different at 3 am and 3 pm, and found anew every day.
+#
+# HALVES, NOT 15%. With a 15% shrink one refusal outweighed four successes,
+# so the gap only came down while the site served four loads in five. On
+# production, 4-5 Dec 2026, Goibibo served about six loads in ten AT the
+# two-hour ceiling -- spacing them out was not buying any success -- and the
+# gap stayed pinned there all day: 18 loads in 19 hours across three hotels,
+# 114 checks skipped, ASG's and Sterling's Goibibo prices ten hours old. A
+# site that refuses every load still climbs to the ceiling as before.
 # A source that never refuses us is never paced: nothing changes for it.
 #
 # WHY THE CEILING IS HOURS, NOT THE HALF HOUR THE 80% TABLE WOULD SUGGEST.
@@ -160,19 +168,70 @@ def penalise_source(source_id: int, *, seconds: int = 3600) -> None:
 #
 # One atomic script reserves the slot, so two browser workers cannot both
 # take it. Fails open like the token bucket: a Redis outage paces nothing.
+#
+# WHOSE TURN: THE HOTEL LOADED LONGEST AGO, NOT WHOEVER KNOCKS FIRST.
+# 30 Nov - 1 Dec 2026 on production, Goibibo paced: ASG was loaded ten times,
+# Ananthyam ten, Sterling twice -- and Sterling is the hotel every Goibibo
+# repricing rule follows, so its price sat thirteen hours old on Attention
+# while the site was serving the other two. All three were skipped while the
+# gap ran and asked again a minute or three after it, and the first to ask
+# took the one load. So every hotel waiting on a paced site is remembered,
+# and when the gap opens the one whose last load is oldest goes; the rest are
+# told to wait out a short grace and are asked again behind it. A hotel that
+# is waiting but does not come back within the grace (switched off, its
+# worker busy) gives up its turn to whoever asks next, so a slot is never
+# left idle for longer than that.
 PACE_MIN_AFTER_REFUSAL = 300
 PACE_MAX_SECONDS = 7200
-PACE_SHRINK = 0.85
+PACE_SHRINK = 0.5
+#: How long the hotel whose turn it is has to take an open slot.
+PACE_TURN_GRACE_SECONDS = 300
+#: A waiter not heard from in this long has stopped waiting (longer than the
+#: widest gap, since a waiter is only asked again once per gap).
+PACE_WAITER_STALE_SECONDS = PACE_MAX_SECONDS + 900
 _PACE_TTL_SECONDS = 24 * 3600
 
 _PACE_TAKE_LUA = """
 local gap = tonumber(redis.call('GET', KEYS[1]))
-if gap == nil then return '0' end
 local now = tonumber(ARGV[1])
+local ttl = tonumber(ARGV[2])
+local me = ARGV[3]
+local grace = tonumber(ARGV[4])
+local stale = tonumber(ARGV[5])
+if gap == nil then
+  if me ~= '' then redis.call('HDEL', KEYS[3], me) end
+  return '0'
+end
+if me ~= '' then
+  redis.call('HSET', KEYS[3], me, tostring(now))
+  redis.call('EXPIRE', KEYS[3], ttl)
+end
 local last = tonumber(redis.call('GET', KEYS[2]) or '0')
 local wait = last + gap - now
 if wait > 0 then return tostring(wait) end
-redis.call('SET', KEYS[2], tostring(now), 'EX', tonumber(ARGV[2]))
+local open_for = now - (last + gap)
+if open_for < grace then
+  local seen = redis.call('HGETALL', KEYS[3])
+  local best, best_at = nil, nil
+  for i = 1, #seen, 2 do
+    local who, at = seen[i], tonumber(seen[i + 1])
+    if now - at > stale then
+      redis.call('HDEL', KEYS[3], who)
+    else
+      local loaded = tonumber(redis.call('HGET', KEYS[4], who) or '0')
+      if best == nil or loaded < best_at or (loaded == best_at and who < best) then
+        best, best_at = who, loaded
+      end
+    end
+  end
+  if best ~= nil and best ~= me then return tostring(grace - open_for) end
+end
+redis.call('SET', KEYS[2], tostring(now), 'EX', ttl)
+if me ~= '' then
+  redis.call('HDEL', KEYS[3], me)
+  redis.call('HSET', KEYS[4], me, tostring(now))
+  redis.call('EXPIRE', KEYS[4], ttl)
+end
 return '0'
 """
 
@@ -185,11 +244,33 @@ def _pace_last_key(source_id: int) -> str:
     return f"ratelimit:pace_last:{source_id}"
 
 
-def pace_take(source_id: int) -> float:
-    """Seconds until this source may be loaded again; 0 means go (slot taken)."""
+def _pace_waiting_key(source_id: int) -> str:
+    return f"ratelimit:pace_waiting:{source_id}"
+
+
+def _pace_loaded_key(source_id: int) -> str:
+    return f"ratelimit:pace_loaded:{source_id}"
+
+
+def _pace_outcome_key(source_id: int) -> str:
+    return f"ratelimit:pace_outcome:{source_id}"
+
+
+def pace_take(source_id: int, who: str | int | None = None) -> float:
+    """Seconds until this source may be loaded again; 0 means go (slot taken).
+
+    ``who`` is the page asking (a hotel_source id). While the source is paced
+    it is remembered as waiting, and an open slot goes to the waiter loaded
+    longest ago -- see the comment above.
+    """
     try:
-        raw = get_redis().eval(_PACE_TAKE_LUA, 2, _pace_gap_key(source_id),
-                               _pace_last_key(source_id), time.time(), _PACE_TTL_SECONDS)
+        raw = get_redis().eval(
+            _PACE_TAKE_LUA, 4,
+            _pace_gap_key(source_id), _pace_last_key(source_id),
+            _pace_waiting_key(source_id), _pace_loaded_key(source_id),
+            time.time(), _PACE_TTL_SECONDS, "" if who is None else str(who),
+            PACE_TURN_GRACE_SECONDS, PACE_WAITER_STALE_SECONDS,
+        )
         return max(0.0, float(raw))
     except (redis.RedisError, TypeError, ValueError) as exc:
         log.warning("pace_check_failed", source_id=source_id, error=str(exc))
@@ -205,23 +286,55 @@ def pace_gap(source_id: int) -> float:
         return 0.0
 
 
-def pace_refused(source_id: int) -> float:
-    """The site refused a page: widen the gap. Returns the new gap."""
+def _last_outcome(r, source_id: int) -> str:
+    raw = r.get(_pace_outcome_key(source_id))
+    return raw.decode() if isinstance(raw, bytes) else (raw or "")
+
+
+def pace_refused(source_id: int, who: str | int | None = None) -> float:
+    """The site refused a page: widen the gap. Returns the new gap.
+
+    ONE HOTEL'S REFUSAL RIGHT AFTER ANOTHER HOTEL WAS SERVED DOES NOT DOUBLE
+    IT. 30 Nov - 1 Dec 2026, Goibibo on production: every refusal (four) was
+    Ananthyam's page, while ASG was served ten times out of ten and Sterling
+    two out of two. Each of the four doubled the gap for all three hotels, up
+    to two hours, and fifteen-percent shrinks on success never walked it
+    back. The site was serving us; one page was not. So a refusal that comes
+    straight after a different hotel's page was served keeps the gap as it
+    is (at least the five-minute floor, so the turns above still apply) and
+    spaces the next load from now. A refusal after a refusal -- this hotel
+    again, or a second hotel -- is the site, and doubles it as before.
+    """
     try:
         r = get_redis()
-        gap = min(PACE_MAX_SECONDS, max(PACE_MIN_AFTER_REFUSAL, pace_gap(source_id) * 2))
+        current = pace_gap(source_id)
+        previous = _last_outcome(r, source_id)
+        me = "" if who is None else str(who)
+        isolated = bool(me) and previous.startswith("ok:") and previous != f"ok:{me}"
+        if isolated:
+            gap = min(PACE_MAX_SECONDS, max(PACE_MIN_AFTER_REFUSAL, current))
+        else:
+            gap = min(PACE_MAX_SECONDS, max(PACE_MIN_AFTER_REFUSAL, current * 2))
         r.set(_pace_gap_key(source_id), str(gap), ex=_PACE_TTL_SECONDS)
         # The refused load counts as the last one: the gap runs from it.
         r.set(_pace_last_key(source_id), str(time.time()), ex=_PACE_TTL_SECONDS)
-        log.warning("source_paced", source_id=source_id, gap_s=round(gap))
+        r.set(_pace_outcome_key(source_id), f"refused:{me}", ex=_PACE_TTL_SECONDS)
+        log.warning("source_paced", source_id=source_id, gap_s=round(gap),
+                    refused=me or None, one_page_only=isolated)
         return gap
     except redis.RedisError as exc:
         log.warning("pace_widen_failed", source_id=source_id, error=str(exc))
         return 0.0
 
 
-def pace_succeeded(source_id: int, base_seconds: float) -> None:
+def pace_succeeded(source_id: int, base_seconds: float,
+                   who: str | int | None = None) -> None:
     """A page came back: narrow the gap; at the source's own budget, stop pacing."""
+    try:
+        get_redis().set(_pace_outcome_key(source_id),
+                        f"ok:{'' if who is None else who}", ex=_PACE_TTL_SECONDS)
+    except redis.RedisError as exc:
+        log.warning("pace_outcome_failed", source_id=source_id, error=str(exc))
     gap = pace_gap(source_id)
     if gap <= 0:
         return

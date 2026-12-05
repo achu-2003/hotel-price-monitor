@@ -170,7 +170,7 @@ class _ReadHere(Exception):
 
 
 def _reads_here(monkeypatch):
-    def reached(_source_id):
+    def reached(_source_id, _who=None):
         raise _ReadHere
 
     monkeypatch.setattr(tasks_fetch, "pace_take", reached)
