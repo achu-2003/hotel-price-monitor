@@ -55,7 +55,7 @@ from app.adapters.playwright_direct_site import _cache_or_none
 from app.adapters.playwright_ota import PlaywrightOtaAdapter
 from app.adapters.robots import RobotsChecker
 from app.config import get_settings
-from app.core.errors import RateLimitedError, SchemaDriftError
+from app.core.errors import ProxyUnreachableError, RateLimitedError, SchemaDriftError
 from app.core.logging import get_logger
 from app.services import meal_plan
 
@@ -123,7 +123,16 @@ class GoibiboAdapter(PlaywrightOtaAdapter):
         # address on its own. So a refusal on one is followed by one look
         # through the other, and the one that is served goes first next time.
         # With no proxy set there is only one route and nothing changes.
+        #
+        # A PROXY THAT IS DOWN IS A ROUTE THAT IS CLOSED, not a failed check.
+        # 5 Dec 2026: the warp container stopped carrying pages
+        # (ERR_SOCKS_CONNECTION_FAILED) and every Goibibo check it went first
+        # on failed as `network` without ever trying the server's own address,
+        # which Goibibo had served that same morning. So the other route is
+        # tried then too. A refusal outranks a dead proxy when both fail: it
+        # is what the site said, and it is what paces the next look.
         refused: RateLimitedError | None = None
+        unreachable: ProxyUnreachableError | None = None
         for direct in _routes():
             try:
                 result = self._read(context, url, config, direct=direct)
@@ -132,10 +141,17 @@ class GoibiboAdapter(PlaywrightOtaAdapter):
                          route=_route_name(direct))
                 refused = exc
                 continue
+            except ProxyUnreachableError as exc:
+                log.warning("goibibo_proxy_unreachable", hotel=context.hotel_name,
+                            error=exc.message)
+                unreachable = exc
+                continue
             _remember_route(direct)
             return result
-        assert refused is not None
-        raise refused
+        if refused is not None:
+            raise refused
+        assert unreachable is not None
+        raise unreachable
 
     def _read(self, context: FetchContext, url: str, config: dict, *,
               direct: bool) -> FetchResult:

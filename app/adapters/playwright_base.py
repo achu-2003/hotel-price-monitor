@@ -63,6 +63,7 @@ from app.core.errors import (
     FetchError,
     HttpStatusError,
     NetworkError,
+    ProxyUnreachableError,
     TimeoutError_,
 )
 from app.core.logging import get_logger
@@ -717,7 +718,7 @@ def open_page(
             ):
                 proxy = _visitor_proxy()
                 if proxy is not None:
-                    raise NetworkError(
+                    raise ProxyUnreachableError(
                         visitor_proxy.explain(message, proxy),
                         context={"url": url, "proxy": proxy.address},
                     ) from exc

@@ -50,6 +50,14 @@ class NetworkError(FetchError):
     max_retries = 3
 
 
+class ProxyUnreachableError(NetworkError):
+    """The visitor proxy did not carry the page; nothing reached the site.
+
+    Its own class so an adapter with another way out (Goibibo's own address)
+    can take it instead of failing the check over a dead proxy container.
+    """
+
+
 class TimeoutError_(FetchError):  # noqa: N801 - avoid shadowing builtins
     error_class = ErrorClass.TIMEOUT
     is_transient = True
