@@ -3084,6 +3084,7 @@ async def repricing_page(request: Request, user: DashUser, session: DbSession):
             night=check_in,
             benchmark=rule_benchmark,
             moved_today=set(await session.scalars(repricing_data.moved_stmt(user.id, check_in, settings.channel))),
+            now=datetime.now(UTC),
         )
         # Every mapped room gets a row, read tonight or not -- except a room
         # this website has never shown, which is named under the table
@@ -3211,6 +3212,7 @@ async def repricing_page(request: Request, user: DashUser, session: DbSession):
                 night=check_in, benchmark=lane_benchmark,
                 moved_today=set(await session.scalars(
                     repricing_data.moved_stmt(user.id, check_in, lane.channel, main=False))),
+                now=datetime.now(UTC),
             ) if lane_benchmark is not None else []
             lane_have = {p.room_type_id for p in lane_proposals}
             lane_rooms, lane_never = repricing_data.split_never_listed(
@@ -3292,6 +3294,9 @@ async def repricing_page(request: Request, user: DashUser, session: DbSession):
         check_in=check_in, latest_rms=latest_rms, advice=advice, ai_wanted=ai_wanted,
         channel_rms=channel_rms,
         never_listed=never_listed, lanes=lanes, lane_sources=lane_sources, unruled_channels=unruled_channels,
+        # Every site by id, switched off or not: a row followed on another
+        # site names it (Proposal.their_site_id).
+        site_names=dict((await session.execute(select(Source.id, Source.display_name))).all()),
         has_rate_app=app_row is not None, rule=repricing_rule,
         last_auto_change=last_auto_change, auto_changes_today=auto_changes_today, today=today,
     )

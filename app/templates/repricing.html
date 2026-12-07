@@ -104,6 +104,12 @@
   {%- if benchmark is defined and benchmark and p.benchmark and p.benchmark != benchmark.name -%}
     <br><span class="muted other-hotel">at {{ p.benchmark }}, not {{ benchmark.name }}</span>
   {%- endif -%}
+  {#- Their room is not on sale on our site tonight, so it is followed on the
+      site that still sells it (repricing._elsewhere). Said on the row: the
+      two prices come from different sites. -#}
+  {%- if p.their_site_id is defined and p.their_site_id -%}
+    <br><span class="muted other-site">read on {{ site_names.get(p.their_site_id, 'another site') if site_names is defined else 'another site' }}: not on sale on this site tonight</span>
+  {%- endif -%}
 {% endmacro %}
 
 {#

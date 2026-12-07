@@ -223,6 +223,7 @@ def compute(session, owner_user_id: int, check_in, check_out,
         benchmark=benchmark,
         moved_today=set(session.scalars(data.moved_stmt(owner_user_id, check_in, lane.channel,
                                                          main=lane.main))),
+        now=datetime.now(UTC),
     )
     return proposals, settings, mappings
 

@@ -121,6 +121,10 @@ class Competitor:
     #: median does not care -- it is the market's level either way -- but
     #: :class:`Benchmark` does, because that is the whole of its input.
     source_id: int | None = None
+    #: When the site last read this price. Only a reading taken from ANOTHER
+    #: site than ours needs it (see :func:`_elsewhere`): the lane's own site
+    #: is already checked for age by the worker's stale guard.
+    read_at: datetime | None = None
 
     def as_json(self) -> dict:
         return {"hotel": self.hotel, "room": self.room, "price": str(self.price), "note": self.note,
@@ -174,6 +178,11 @@ class Proposal:
     #: The board THEIR price was read on, when it is not the lane's: a pair
     #: with a board of its own (:attr:`Benchmark.room_boards`).
     their_board: str | None = None
+    #: The site THEIR price was read on, when it is not ours: the hotel this
+    #: room follows is not on sale on our site tonight, so the same room is
+    #: followed where it still is (see :func:`_elsewhere`). ``None`` when
+    #: both prices come from the same site, which is the normal case.
+    their_site_id: int | None = None
     #: The board ``our_price`` is quoted on. Normally the one the rule was
     #: told to use, but a room the site sells only room-only falls back to
     #: what it does sell, and then this is what says so -- and what the page
@@ -536,15 +545,16 @@ def _night(rows, own_hotel_id: int, with_tax: bool = False, meal_plan: str | Non
         before = previous.get(series.offer_key) if previous else None
         if before is not None and before < shown.amount:
             shown = replace(shown, amount=before)
+        read_at = getattr(series, "last_checked_at", None)
         if not series.is_available:
             last_known.setdefault(tier, {}).setdefault(hotel.id, []).append(
                 Competitor(hotel=hotel.name, room=room_name, price=shown.amount, note=shown.note,
-                           sold_out=True, source_id=series.source_id)
+                           sold_out=True, source_id=series.source_id, read_at=read_at)
             )
             continue
         theirs.setdefault(tier, {}).setdefault(hotel.id, []).append(
             Competitor(hotel=hotel.name, room=room_name, price=shown.amount, note=shown.note,
-                       source_id=series.source_id)
+                       source_id=series.source_id, read_at=read_at)
         )
     sold_out = {
         tier: {hid: name for hid, name in hotels.items() if hid not in theirs.get(tier, {})}
@@ -697,6 +707,34 @@ def _benchmark_room(theirs: dict, hotel_id: int, source_id: int | None,
     return _cheapest_of(rooms, source_id)
 
 
+def _elsewhere(theirs: dict, hotel_id: int, our_source: int | None, room_name: str,
+               now: datetime, max_age: timedelta) -> Competitor | None:
+    """The followed hotel's NAMED room on ANOTHER site, bookable and read lately.
+
+    The owner's rule for a followed room that is not on sale on our site
+    (7 Dec 2026): follow the same room where it still is. Since 2 Dec
+    Ananthyam takes no bookings on Booking.com and shows sold out on Agoda,
+    so every room following it there was held, every night, while Goibibo
+    went on selling the very rooms they are paired with.
+
+    The same room and nothing else -- the owner named it, and sliding to
+    whichever other room is cheapest is the guess :func:`_benchmark_room`
+    refuses. Only a reading at most ``max_age`` old: the lane's stale guard
+    checks the lane's own site, so a price from another site has to answer
+    for its own age here, or a two-day-old Goibibo figure would be followed
+    as tonight's. The cheapest such reading when several sites have one.
+    """
+    key = normalize_room_name(room_name)
+    if not key:
+        return None
+    rooms = [c for by_hotel in theirs.values()
+             for c in (by_hotel.get(hotel_id) or [])
+             if normalize_room_name(c.room) == key and not c.sold_out
+             and c.source_id is not None and c.source_id != our_source
+             and c.read_at is not None and now - c.read_at <= max_age]
+    return min(rooms, key=lambda c: c.price, default=None)
+
+
 def usual_gaps_against(rows, *, own_hotel_id: int,
                        benchmark_hotel_id: int) -> dict[int, tuple[Decimal, int]]:
     """Where each of our rooms usually sits against ONE named hotel.
@@ -765,7 +803,8 @@ def propose(rows, *, own_hotel_id: int, rule: Rule,
             usual: dict[int, tuple[Decimal, int]] | None = None,
             night: date | None = None,
             benchmark: Benchmark | None = None,
-            moved_today: set[int] | frozenset[int] = frozenset()) -> list[Proposal]:
+            moved_today: set[int] | frozenset[int] = frozenset(),
+            now: datetime | None = None) -> list[Proposal]:
     """Rows from the matrix query in, one proposal per room of the owner's out.
 
     ``rows`` are ``(series, hotel, room_name)`` for one night and occupancy,
@@ -775,7 +814,9 @@ def propose(rows, *, own_hotel_id: int, rule: Rule,
     was looked up" and aims at the median itself (gap 1), which only a test
     wants -- a room missing from a dict that WAS passed is held. ``night``
     is the date, for the weekend lift. ``moved_today`` is the rooms already
-    written for this night, held until the next.
+    written for this night, held until the next. ``now`` lets a paired room
+    whose followed room is not on sale on our site follow that room on
+    another site (:func:`_elsewhere`); without it such a room is held.
 
     ``benchmark`` REPLACES all of that for the rooms it can reach. See
     :class:`Benchmark`: the target is that one hotel's entry price for the
@@ -916,6 +957,21 @@ def propose(rows, *, own_hotel_id: int, rule: Rule,
                 entry = _their(spare_board)
                 if entry is not None:
                     their_board = spare_board
+            # NOT ON SALE HERE: THE SAME ROOM WHERE IT STILL IS (owner, 7 Dec
+            # 2026). Boards in the same order as above, so a room compared on
+            # breakfast still is when the breakfast rate exists elsewhere.
+            their_site = None
+            if entry is None and their_room is not None and now is not None:
+                boards_to_try = [their_board]
+                if (room_type_id not in room_boards and spare_board
+                        and spare_board != their_board and spare_board in nights):
+                    boards_to_try.append(spare_board)
+                for a_board in boards_to_try:
+                    entry = _elsewhere(nights[a_board][1], hotel_id, our_source, their_room,
+                                       now, STALE_AFTER)
+                    if entry is not None:
+                        their_board, their_site = a_board, entry.source_id
+                        break
             if entry is None:
                 # Deliberately one reason and not two. "No room of that tier"
                 # and "no room of that tier on the site we are priced on" are
@@ -934,9 +990,11 @@ def propose(rows, *, own_hotel_id: int, rule: Rule,
                 gone = (f"{hotel}'s \"{their_room}\" is not on sale tonight{on_board}"
                         if their_room else
                         f"{hotel} has no {label_for(tier)} room on sale tonight{on_board}")
+                nowhere = (", nor on any other site read in the last two hours"
+                           if their_room is not None and now is not None else "")
                 proposals.append(Proposal(
                     **base, market=None, target=None, benchmark=hotel,
-                    held=f"{gone} on the site our own price comes from, so there is "
+                    held=f"{gone} on the site our own price comes from{nowhere}, so there is "
                          f"nothing to follow: the rate stays as it is",
                 ))
                 continue
@@ -985,7 +1043,8 @@ def propose(rows, *, own_hotel_id: int, rule: Rule,
             proposals.append(Proposal(**base, market=entry.price, target=target, held=held,
                                       capped=capped, wanted=wanted, benchmark=hotel,
                                       benchmark_entry=entry, exact=True,
-                                      their_board=their_board if their_board != board else None))
+                                      their_board=their_board if their_board != board else None,
+                                      their_site_id=their_site))
             continue
 
         if len(competitors) < rule.min_competitors:
