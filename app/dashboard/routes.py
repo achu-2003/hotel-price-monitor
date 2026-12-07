@@ -55,6 +55,7 @@ from app.db.models import (
     Hotel,
     HotelRecipient,
     HotelSource,
+    MatchMethod,
     MonitoringError,
     MonitorTarget,
     Notification,
@@ -68,6 +69,7 @@ from app.db.models import (
     RepricingSettings,
     RmsRoomMapping,
     RoomType,
+    RoomTypeAlias,
     Source,
     UnmatchedOffer,
     User,
@@ -82,6 +84,8 @@ from app.services import rate_gap
 from app.services import repricing as repricing_rule
 from app.services import repricing_data
 from app.services import room_moves
+from app.services import room_renames
+from app.services.room_matching import normalize_room_name
 from app.services import retention
 from app.services.dates import local_today, next_weekend
 from app.services.ownership import owned_hotel_ids, owns, scope_hotels
@@ -2558,6 +2562,10 @@ class AttentionLists:
     #: (error, hotel name or None, site name or None), newest first.
     errors: list[tuple]
     unmatched_total: int
+    #: Sites that stopped showing a mapped room while starting to show a new
+    #: one of ours (see services/room_renames). Counted by the new names, each
+    #: of which is one question.
+    renamed: list = ()
 
     def counts(self) -> dict[str, int]:
         counts = {
@@ -2565,6 +2573,7 @@ class AttentionLists:
             "paused": len(self.paused),
             "errors": len(self.errors),
             "unmatched": self.unmatched_total,
+            "renamed": sum(len(r.appeared) for r in self.renamed),
         }
         counts["total"] = sum(counts.values())
         return counts
@@ -2665,7 +2674,102 @@ async def _attention_lists(session, user: User, now: datetime) -> AttentionLists
     ) or 0
 
     return AttentionLists(stale=stale, paused=paused, errors=errors,
-                          unmatched_total=unmatched_total)
+                          unmatched_total=unmatched_total,
+                          renamed=await _rename_suspects(session, user, watched, now))
+
+
+async def _rename_suspects(session, user: User, watched: list[WatchedTarget],
+                           now: datetime) -> list[room_renames.RenameSuspect]:
+    """Each site that may have renamed one of OUR rooms (services/room_renames).
+
+    Only our own property: its rooms are the ones with RMS rows, and a
+    competitor's rename is already absorbed by the pairing's name matching.
+    Only sites still being read, so a switched-off site cannot look like it
+    stopped listing everything.
+    """
+    sites: dict[int, dict[int, str]] = {}
+    hotel_names: dict[int, str] = {}
+    own_ids = set(await session.scalars(
+        select(Hotel.id).where(Hotel.owner_user_id == user.id, Hotel.is_own_property.is_(True),
+                               Hotel.is_active.is_(True))))
+    for w in watched:
+        if w.hotel_id in own_ids:
+            sites.setdefault(w.hotel_id, {})[w.source_id] = w.source_name
+            hotel_names[w.hotel_id] = w.hotel_name
+    if not sites:
+        return []
+    hotel_ids = list(sites)
+    today = local_today(get_settings().timezone)
+
+    rooms = (await session.execute(
+        select(RoomType.id, RoomType.hotel_id, RoomType.name, RoomType.canonical_name)
+        .where(RoomType.hotel_id.in_(hotel_ids), RoomType.is_active.is_(True))
+    )).all()
+    names = {r.id: r.name for r in rooms}
+    canonical = {r.id: r.canonical_name for r in rooms}
+    hotel_of = {r.id: r.hotel_id for r in rooms}
+    by_canonical: dict[tuple[int, str], int] = {(r.hotel_id, r.canonical_name): r.id for r in rooms}
+
+    stats: dict[tuple[int, int], dict[int, tuple[datetime, datetime]]] = {}
+    for hotel_id, source_id, room_type_id, first, last in (await session.execute(
+        select(PriceSeries.hotel_id, PriceSeries.source_id, PriceSeries.room_type_id,
+               func.min(PriceSeries.first_seen_at), func.max(PriceSeries.last_checked_at))
+        .join(RoomType, PriceSeries.room_type_id == RoomType.id)
+        .where(PriceSeries.hotel_id.in_(hotel_ids), RoomType.is_active.is_(True),
+               PriceSeries.check_in >= today - room_renames.LOOKBACK)
+        .group_by(PriceSeries.hotel_id, PriceSeries.source_id, PriceSeries.room_type_id)
+    )).all():
+        stats.setdefault((hotel_id, source_id), {})[room_type_id] = (first, last)
+
+    tonight: dict[tuple[int, int], dict[int, Decimal]] = {}
+    for hotel_id, source_id, room_type_id, price in (await session.execute(
+        select(PriceSeries.hotel_id, PriceSeries.source_id, PriceSeries.room_type_id,
+               func.min(PriceSeries.current_price))
+        .where(PriceSeries.hotel_id.in_(hotel_ids), PriceSeries.check_in == today,
+               PriceSeries.is_available.is_(True))
+        .group_by(PriceSeries.hotel_id, PriceSeries.source_id, PriceSeries.room_type_id)
+    )).all():
+        tonight.setdefault((hotel_id, source_id), {})[room_type_id] = price
+
+    mapped = set(await session.scalars(
+        select(RmsRoomMapping.room_type_id).where(RmsRoomMapping.owner_user_id == user.id,
+                                                  RmsRoomMapping.is_enabled.is_(True))))
+    decided: dict[tuple[int, int], set[str]] = {}
+    for hotel_id, source_id, normalized in (await session.execute(
+        select(RoomTypeAlias.hotel_id, RoomTypeAlias.source_id, RoomTypeAlias.normalized_name)
+        .where(RoomTypeAlias.hotel_id.in_(hotel_ids),
+               RoomTypeAlias.match_method == MatchMethod.MANUAL)
+    )).all():
+        decided.setdefault((hotel_id, source_id), set()).add(normalized)
+
+    # A repricing lane's own naming on its site (Agoda's "Suite Room" is our
+    # Family Suite) is already settled: neither side of it is a question.
+    read_as: dict[tuple[int, int], dict[int, set[int]]] = {}
+    for rule_row in (await session.scalars(repricing_data.channel_rules_stmt(user.id))).all():
+        lane = repricing_data.extra_lane(rule_row)
+        if lane.source_id is None:
+            continue
+        for hotel_id in hotel_ids:
+            for room_type_id, site_name in lane.ours.items():
+                hit = by_canonical.get((hotel_id, normalize_room_name(site_name)))
+                if hit is not None:
+                    read_as.setdefault((hotel_id, lane.source_id), {}) \
+                        .setdefault(room_type_id, set()).add(hit)
+
+    out = []
+    for hotel_id, site_map in sites.items():
+        own_mapped = {rt for rt in mapped if hotel_of.get(rt) == hotel_id}
+        for source_id, source_name in site_map.items():
+            key = (hotel_id, source_id)
+            gone, appeared = room_renames.suspects_on_site(
+                stats.get(key, {}), names=names, canonical=canonical, mapped=own_mapped,
+                read_as=read_as.get(key), decided=decided.get(key, set()),
+                prices=tonight.get(key))
+            if appeared:
+                out.append(room_renames.RenameSuspect(
+                    hotel_id=hotel_id, hotel_name=hotel_names[hotel_id], source_id=source_id,
+                    source_name=source_name, gone=gone, appeared=appeared))
+    return out
 
 
 #: Rows drawn per list. The badge and the headings count everything; a list
@@ -2724,7 +2828,7 @@ async def attention_page(request: Request, user: DashUser, session: DbSession):
 
     return await _render(
         request, user, session, "attention.html", attention_lists=lists,
-        stale=lists.stale, paused=lists.paused,
+        stale=lists.stale, paused=lists.paused, renamed=lists.renamed,
         unmatched=unmatched, unmatched_total=lists.unmatched_total,
         rooms_by_hotel=rooms_by_hotel,
         errors=lists.errors[:ATTENTION_ROWS_SHOWN], errors_total=len(lists.errors),

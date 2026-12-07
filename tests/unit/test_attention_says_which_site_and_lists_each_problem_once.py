@@ -57,7 +57,18 @@ def test_the_badge_counts_exactly_the_rows_listed():
     lists = AttentionLists(stale=[row], paused=[], errors=[("e", "Sterling", "Goibibo")] * 3,
                            unmatched_total=140)
     assert lists.counts() == {"stale": 1, "paused": 0, "errors": 3,
-                              "unmatched": 140, "total": 144}
+                              "unmatched": 140, "renamed": 0, "total": 144}
+
+
+def test_the_badge_counts_each_renamed_room_asked_about():
+    from app.services.room_renames import Appeared, RenameSuspect
+    when = NOW
+    suspect = RenameSuspect(hotel_id=9, hotel_name="ASG", source_id=6, source_name="Agoda",
+                            gone=(), appeared=(Appeared(119, "Classic Hotel Room", when),
+                                               Appeared(120, "Honeymoon Suite", when)))
+    lists = AttentionLists(stale=[], paused=[], errors=[], unmatched_total=0, renamed=[suspect])
+    assert lists.counts()["renamed"] == 2
+    assert lists.counts()["total"] == 2
 
 
 # -- never fetched, never "gone quiet" ---------------------------------------

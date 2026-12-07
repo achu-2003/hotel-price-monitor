@@ -47,6 +47,7 @@ from app.schemas.hotels import (
     RoomTypeOut,
     RoomTypeUpdate,
     ReplaceUrl,
+    SameRoomOnSite,
     ReplaceUrlResult,
 )
 from app.core.logging import get_logger
@@ -1117,6 +1118,74 @@ async def update_room(
     )
     await session.commit()
     return RoomTypeOut.model_validate(room)
+
+
+@router.post("/rooms/{room_id}/same-room", response_model=list[AliasOut])
+async def same_room_on_site(
+    room_id: int, payload: SameRoomOnSite, request: Request, session: DbSession, admin: AdminUser
+):
+    """Say which of our rooms a site's new name is -- or that it is a new room.
+
+    ``room_id`` is the room ingest created for the new name. Answered with a
+    mapped room, every alias that sends this site's offers to ``room_id``
+    (its name, and the site's own room id where the site has one) is pointed
+    at that room instead, as a manual decision: from the next reading the
+    price lands on the room with the RMS row, and Repricing prices it.
+    Answered with nothing, the name is pinned to its own room, manually, so
+    Attention stops asking. Only this site is touched: the same words on
+    another site may well be another room.
+    """
+    room = await get_object_or_404(session, RoomType, room_id, "Room type")
+    await owned_hotel_or_404(session, room.hotel_id, admin)
+    target = room
+    if payload.room_type_id is not None:
+        target = await get_object_or_404(session, RoomType, payload.room_type_id, "Room type")
+        if target.hotel_id != room.hotel_id:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Both rooms must belong to the same hotel.",
+            )
+
+    aliases = list((await session.scalars(
+        select(RoomTypeAlias).where(
+            RoomTypeAlias.hotel_id == room.hotel_id,
+            RoomTypeAlias.source_id == payload.source_id,
+            RoomTypeAlias.room_type_id == room.id,
+        )
+    )).all())
+    own_name = next((a for a in aliases if a.normalized_name == room.canonical_name), None)
+    if own_name is None:
+        # Matched by its own canonical name, which needs no alias -- so the
+        # decision needs one written, or the name would keep matching here.
+        own_name = await session.scalar(select(RoomTypeAlias).where(
+            RoomTypeAlias.hotel_id == room.hotel_id,
+            RoomTypeAlias.source_id == payload.source_id,
+            RoomTypeAlias.normalized_name == room.canonical_name,
+        ))
+        if own_name is None:
+            own_name = RoomTypeAlias(
+                room_type_id=target.id, hotel_id=room.hotel_id, source_id=payload.source_id,
+                raw_name=room.name[:300], normalized_name=room.canonical_name,
+                match_method=MatchMethod.MANUAL, confidence=1.0,
+            )
+            session.add(own_name)
+        aliases.append(own_name)
+    for alias in aliases:
+        alias.room_type_id = target.id
+        if not alias.normalized_name.startswith("#"):
+            # A site room id stays the matcher's own link; the name is the
+            # person's decision, and is what outranks the id from now on.
+            alias.match_method = MatchMethod.MANUAL
+            alias.confidence = 1.0
+    await session.flush()
+    await record_audit(
+        session, user=admin, action="update", entity="room_type_alias", entity_id=room.id,
+        after={"source_id": payload.source_id, "same_as": payload.room_type_id,
+               "aliases": [a.normalized_name for a in aliases]},
+        request=request,
+    )
+    await session.commit()
+    return [AliasOut.model_validate(a) for a in aliases]
 
 
 @router.post(

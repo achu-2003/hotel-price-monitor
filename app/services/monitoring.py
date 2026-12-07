@@ -410,8 +410,9 @@ def record_success(
     Schema drift too. It says "the selectors no longer match this site",
     and a check that has just read rooms off the same site says they do --
     whether because the drift was a slow page all along, or because a repair
-    fixed it. A block, a robots refusal or a config fault still needs a
-    person, and stays.
+    fixed it. A config fault likewise: the config it says is incomplete has
+    just read the page. A block or a robots refusal still needs a person,
+    and stays.
 
     EXCEPT THE COLLAPSED-OFFERS ALERT. It is filed as schema drift too, but a
     successful ingest is exactly when it is raised: the page read fine and
@@ -444,6 +445,12 @@ def record_success(
                     MonitoringError.error_class == ErrorClass.PARSE_SCHEMA_DRIFT,
                     ~func.coalesce(MonitoringError.context.has_key("names_seen"), False),
                 ),
+                # "The config is missing its selectors" is answered the same
+                # way: this check just read rooms with that same config. On
+                # 6 Dec Hotel Hills' Agoda page rendered blank once (0
+                # characters), was filed as a config fault, and stayed on
+                # Attention after every check since had read the hotel fine.
+                MonitoringError.error_class == ErrorClass.ADAPTER_CONFIG,
             ),
             MonitoringError.resolved_at.is_(None),
             MonitoringError.occurred_at < now,

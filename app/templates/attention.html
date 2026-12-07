@@ -101,6 +101,60 @@
 </section>
 {% endif %}
 
+{% if renamed %}
+<section>
+  <h2>Rooms a site may have renamed <span class="muted">— a mapped room stopped showing as a new one appeared</span></h2>
+  <p class="muted">
+    A site that renames a room does not say so: the price goes on arriving
+    under the new name, and the room with the RMS row sits held on Repricing
+    as "not on sale". Say which room each new name is, and from the next check
+    its price lands on that room and Repricing prices it. Nothing is merged
+    until you answer, and only this site is changed.
+  </p>
+  <table class="grid">
+    <thead><tr><th>Hotel</th><th>Site</th><th>Stopped showing</th><th>New name on the site</th><th>It is</th></tr></thead>
+    <tbody>
+      {% for s in renamed %}
+      {% for a in s.appeared %}
+      <tr>
+        <td><a href="/hotels/{{ s.hotel_id }}">{{ s.hotel_name }}</a></td>
+        <td>{{ s.source_name }}</td>
+        <td>
+          {% for g in s.gone %}
+          {{ g.name }} <span class="muted nowrap">last {{ g.last_seen|localtime('%d %b') }}</span>{% if not loop.last %}<br>{% endif %}
+          {% endfor %}
+        </td>
+        <td>
+          <strong>{{ a.name }}</strong>
+          {% if a.price is not none %}<span class="muted">{{ money(a.price) }} tonight</span>{% endif %}
+          <br><span class="muted nowrap">since {{ a.first_seen|localtime('%d %b') }}</span>
+        </td>
+        <td>
+          {% if is_admin %}
+          <form class="inline same-room" data-room-id="{{ a.room_type_id }}" data-source-id="{{ s.source_id }}"
+                data-new-name="{{ a.name }}" data-site="{{ s.source_name }}">
+            <select name="room_type_id" required>
+              <option value="">Choose…</option>
+              {% for g in s.gone %}
+              <option value="{{ g.room_type_id }}" {{ 'selected' if s.gone|length == 1 and s.appeared|length == 1 else '' }}>{{ g.name }}</option>
+              {% endfor %}
+            </select>
+            <button type="submit">Same room</button>
+            <button type="button" class="not-same-room"
+                    title="This is a room of its own, not a new name for one of these. Recorded on this site so it is not asked again.">
+              A different room
+            </button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
+
 {% if unmatched %}
 <section>
   <h2>Rooms to map <span class="muted">— names no alias resolved</span></h2>

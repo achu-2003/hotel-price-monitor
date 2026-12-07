@@ -51,6 +51,17 @@ def test_schema_drift_is_resolved_by_a_later_read_of_the_same_site(session, hote
     assert error.resolved_at is not None
 
 
+def test_a_config_fault_is_resolved_by_a_later_read_with_that_config(session, hotel_fixture):
+    """Hotel Hills, 6 Dec: one blank Agoda page filed as "needs selectors",
+    then every check read the hotel with the same config -- and the row
+    stayed on Attention."""
+    target = hotel_fixture["target"]
+    error = _error(session, target, transient=False, error_class=ErrorClass.ADAPTER_CONFIG)
+    monitoring.record_success(session, [target.id])
+    session.refresh(error)
+    assert error.resolved_at is not None
+
+
 def test_drift_raised_by_the_success_itself_survives_it(session, hotel_fixture):
     """The collapsed-offers alert is recorded by a successful ingest, at the
     success's own timestamp, about that success."""

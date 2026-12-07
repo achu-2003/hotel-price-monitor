@@ -1238,6 +1238,47 @@
     });
   });
   /*
+   * "Rooms a site may have renamed." Both answers are a manual alias on that
+   * one site (POST /rooms/{id}/same-room): with a room, the new name becomes
+   * that room from the next check; without, it stays a room of its own and
+   * the question is not asked again. Confirmed, because "same room" moves
+   * where a price lands.
+   */
+  async function answerSameRoom(form, roomTypeId) {
+    const name = form.dataset.newName || "this room";
+    const site = form.dataset.site || "this site";
+    let question;
+    if (roomTypeId) {
+      const chosen = form.room_type_id.options[form.room_type_id.selectedIndex].text.trim();
+      question = "Treat “" + name + "” on " + site + " as “" + chosen + "”?\n\n" +
+        "From the next check its price is recorded under " + chosen +
+        ", and Repricing prices that room on " + site + ".";
+    } else {
+      question = "Keep “" + name + "” on " + site + " as a room of its own?\n\n" +
+        "Nothing is merged, and this name is not asked about again.";
+    }
+    if (!window.confirm(question)) return;
+    const result = await api(
+      "/api/v1/rooms/" + form.dataset.roomId + "/same-room",
+      "POST",
+      { source_id: Number(form.dataset.sourceId),
+        room_type_id: roomTypeId ? Number(roomTypeId) : null }
+    );
+    if (result.ok) {
+      window.location.reload();
+    } else {
+      window.alert(problemText(result));
+    }
+  }
+  document.querySelectorAll("form.same-room").forEach(function (form) {
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      if (form.room_type_id.value) answerSameRoom(form, form.room_type_id.value);
+    });
+    const other = form.querySelector("button.not-same-room");
+    if (other) other.addEventListener("click", function () { answerSameRoom(form, null); });
+  });
+  /*
    * "None of these." Confirmed, because it closes a row a person will not be
    * shown again -- but no alias is written, so nothing is taught and nothing
    * is merged, and a name that is real comes straight back next time it is

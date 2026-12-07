@@ -309,6 +309,18 @@ class AliasCreate(ORMModel):
     raw_name: str = Field(min_length=1, max_length=300)
 
 
+class SameRoomOnSite(ORMModel):
+    """Attention's answer to "did this site rename one of our rooms?".
+
+    ``room_type_id`` is the mapped room the site's new name really is, or
+    ``None`` for "a different room": either way it is recorded as a manual
+    alias on ``source_id``, and the question is not asked again.
+    """
+
+    source_id: int
+    room_type_id: int | None = None
+
+
 class AliasOut(ORMModel):
     id: int
     room_type_id: int
