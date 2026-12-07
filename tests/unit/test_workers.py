@@ -24,7 +24,7 @@ from app.core.errors import (
 )
 from app.db.models.enums import CircuitState, DateStrategy
 from app.services.dates import StayWindow
-from app.services.monitoring import CIRCUIT_COOLDOWN, DueGroup, _circuit_allows
+from app.services.monitoring import CIRCUIT_COOLDOWN, PROBE_LOST_AFTER, DueGroup, _circuit_allows
 from app.workers.tasks_fetch import _lock_name, _retry_delay, _stay_from_payload, group_to_payload
 
 
@@ -171,8 +171,30 @@ class TestCircuitBreaker:
     def test_half_open_does_not_send_a_second_probe(self):
         # Waiting for the first probe's verdict is the entire point; a second
         # would tell us nothing and double the load on a struggling site.
-        target = _FakeTarget(CircuitState.HALF_OPEN)
-        assert _circuit_allows(target, datetime.now(UTC)) is False
+        now = datetime.now(UTC)
+        target = _FakeTarget(CircuitState.HALF_OPEN, now - timedelta(minutes=40))
+        assert _circuit_allows(target, now) is False
+
+    def test_the_probe_is_stamped_when_it_goes_out(self):
+        now = datetime.now(UTC)
+        target = _FakeTarget(CircuitState.OPEN, now - CIRCUIT_COOLDOWN - timedelta(hours=5))
+        assert _circuit_allows(target, now) is True
+        assert target.circuit_opened_at == now
+
+    def test_a_probe_that_never_answered_is_sent_again(self):
+        # Ananthyam's Goibibo target, half-open from 5 Dec 2026 to 7 Dec:
+        # its probe expired unread in the paced queue, and nothing else
+        # would ever have read the hotel again.
+        now = datetime.now(UTC)
+        target = _FakeTarget(CircuitState.HALF_OPEN, now - PROBE_LOST_AFTER - timedelta(minutes=1))
+        assert _circuit_allows(target, now) is True
+        assert target.circuit_state == CircuitState.HALF_OPEN
+        assert target.circuit_opened_at == now
+        assert _circuit_allows(target, now + timedelta(minutes=5)) is False
+
+    def test_a_half_open_target_with_no_stamp_is_probed(self):
+        target = _FakeTarget(CircuitState.HALF_OPEN, None)
+        assert _circuit_allows(target, datetime.now(UTC)) is True
 
 
 class TestBeatSchedule:

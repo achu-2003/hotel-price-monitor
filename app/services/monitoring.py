@@ -57,6 +57,10 @@ log = get_logger("monitoring")
 FAILURE_THRESHOLD = 5
 #: How long an open circuit stays open before a single probe is allowed.
 CIRCUIT_COOLDOWN = timedelta(hours=1)
+#: How long a half-open probe may go unanswered before it is taken as lost and
+#: another is sent. Well past a fetch message's half-hour life in the queue
+#: (tasks_fetch._STALE_AFTER_SECONDS) plus the fetch itself.
+PROBE_LOST_AFTER = timedelta(hours=1)
 #: Intervals a "retries by itself" error is given to do so before Attention
 #: shows it. One short of "gone quiet" (three), so the evidence is on screen
 #: by the time the silence is.
@@ -330,16 +334,32 @@ def _circuit_allows(target: MonitorTarget, now: datetime) -> bool:
     if target.circuit_state == CircuitState.CLOSED:
         return True
 
+    opened = target.circuit_opened_at
     if target.circuit_state == CircuitState.HALF_OPEN:
         # A probe is already out. Waiting for its verdict is the entire point
-        # of half-open; sending a second would tell us nothing new.
-        return False
+        # of half-open; sending a second would tell us nothing new -- while it
+        # can still arrive.
+        #
+        # A PROBE CAN BE LOST. Ananthyam's Goibibo target went half-open on
+        # 5 Dec 2026 and stayed there: its probe never reported back, so it
+        # was never read again and the two suites that follow it sat held on
+        # Repricing. A fetch message expires unread after half an hour in a
+        # paced queue, and a fetch skipped as already-started, lock-busy or
+        # site-held writes no verdict either. None of those can answer after
+        # PROBE_LOST_AFTER, so past it the probe is lost and another goes out.
+        if opened is not None and now - opened < PROBE_LOST_AFTER:
+            return False
+        target.circuit_opened_at = now
+        log.info("circuit_probe_lost", target_id=target.id)
+        return True
 
-    opened = target.circuit_opened_at
     if opened is not None and now - opened < CIRCUIT_COOLDOWN:
         return False
 
+    # Stamped with the probe's departure, which is what PROBE_LOST_AFTER is
+    # counted from (Attention's "since" then reads "probing since").
     target.circuit_state = CircuitState.HALF_OPEN
+    target.circuit_opened_at = now
     log.info("circuit_half_open", target_id=target.id)
     return True
 
