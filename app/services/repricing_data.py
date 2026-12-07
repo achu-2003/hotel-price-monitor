@@ -16,11 +16,16 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import Select, func, or_, select
 
-from app.db.models import Hotel, PriceObservation, PriceSeries, RepricingAction, RoomType
+from app.db.models import (
+    CheckRun, CheckRunStatus, Hotel, HotelSource, MonitorTarget, PriceObservation, PriceSeries,
+    RepricingAction, RoomType, Source,
+)
 from app.db.models.repricing import RepricingChannelRule, RepricingSettings
 from app.services.meal_plan import ROOM_ONLY
 from app.services.price_display import displayed_price
-from app.services.repricing import HISTORY_NIGHTS, Benchmark
+from app.services.repricing import (
+    HISTORY_NIGHTS, LAST_SOLD_NIGHTS, STALE_AFTER, Benchmark, Competitor,
+)
 from app.services.room_matching import normalize_room_name
 
 
@@ -123,6 +128,90 @@ def with_previous(benchmark: Benchmark | None, rows) -> Benchmark | None:
         if shown.amount is not None:
             previous[row.offer_key] = shown.amount
     return replace(benchmark, previous=previous)
+
+
+def full_hotels_stmt(hotel_ids, check_in: date, now: datetime) -> Select:
+    """Each followed hotel's latest read of the night per site, if it said "sold out".
+
+    Only reads finished in the last :data:`STALE_AFTER`, and only the LATEST
+    per listing: a site that was full at noon and has rooms again at one is
+    not full. ``(hotel_id, site name)`` rows; see :func:`with_sold_out`.
+    """
+    ranked = (
+        select(
+            HotelSource.hotel_id,
+            Source.display_name.label("site"),
+            CheckRun.sold_out,
+            func.row_number().over(
+                partition_by=MonitorTarget.hotel_source_id,
+                order_by=CheckRun.finished_at.desc(),
+            ).label("rank"),
+        )
+        .join(MonitorTarget, CheckRun.monitor_target_id == MonitorTarget.id)
+        .join(HotelSource, MonitorTarget.hotel_source_id == HotelSource.id)
+        .join(Source, HotelSource.source_id == Source.id)
+        .where(
+            HotelSource.hotel_id.in_(_ids(hotel_ids)),
+            CheckRun.check_in == check_in,
+            CheckRun.status == CheckRunStatus.SUCCESS,
+            CheckRun.finished_at >= now - STALE_AFTER,
+        )
+        .subquery()
+    )
+    return select(ranked.c.hotel_id, ranked.c.site).where(
+        ranked.c.rank == 1, ranked.c.sold_out.is_(True)
+    )
+
+
+def last_sold_stmt(hotel_ids, check_in: date, adults: int = 2) -> Select:
+    """Every on-sale price of the followed hotels over the last nights.
+
+    The night itself and the :data:`LAST_SOLD_NIGHTS` before it, newest night
+    first; :func:`with_sold_out` keeps the first per room and board.
+    """
+    return (
+        select(PriceSeries, Hotel.name, RoomType.name)
+        .join(Hotel, PriceSeries.hotel_id == Hotel.id)
+        .join(RoomType, PriceSeries.room_type_id == RoomType.id)
+        .where(
+            PriceSeries.hotel_id.in_(_ids(hotel_ids)),
+            PriceSeries.check_in <= check_in,
+            PriceSeries.check_in >= check_in - timedelta(days=LAST_SOLD_NIGHTS),
+            PriceSeries.adults == adults,
+            PriceSeries.is_available.is_(True),
+        )
+        .order_by(PriceSeries.check_in.desc())
+    )
+
+
+def with_sold_out(benchmark: Benchmark | None, full_rows, last_rows) -> Benchmark | None:
+    """``benchmark`` carrying who is full tonight and each room's last on-sale price.
+
+    ``full_rows`` from :func:`full_hotels_stmt`, ``last_rows`` from
+    :func:`last_sold_stmt`. Each room's price is kept per board AND under
+    ``None`` (the lane that compares the cheapest of each room), from the
+    newest night that sold it, the cheapest site of that night.
+    """
+    if benchmark is None:
+        return None
+    full = {row.hotel_id: row.site for row in full_rows}
+    last: dict = {}
+    night_of: dict = {}
+    for series, hotel_name, room_name in last_rows:
+        shown = displayed_price(series, benchmark.with_tax)
+        key = normalize_room_name(room_name)
+        if shown.amount is None or not key:
+            continue
+        entry = Competitor(hotel=hotel_name, room=room_name, price=shown.amount, note=shown.note,
+                           source_id=series.source_id, read_at=series.last_checked_at)
+        for board in {series.meal_plan, None}:
+            k = (series.hotel_id, key, board)
+            seen = night_of.get(k)
+            if seen is not None and (seen > series.check_in or (
+                    seen == series.check_in and entry.price >= last[k].price)):
+                continue
+            last[k], night_of[k] = entry, series.check_in
+    return replace(benchmark, full=full, last_sold=last)
 
 
 def _ids(hotel_ids) -> list[int]:

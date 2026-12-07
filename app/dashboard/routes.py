@@ -717,9 +717,15 @@ async def _complete_benchmark(session, owner_user_id: int, benchmark, lane, chec
     benchmark = repricing_data.with_pair_hotels(benchmark, lane.hotels, (await session.execute(
         repricing_data.pair_hotels_stmt(owner_user_id, lane.hotels.values())
     )).all() if lane.hotels else [])
-    return repricing_data.with_previous(benchmark, (await session.execute(
+    benchmark = repricing_data.with_previous(benchmark, (await session.execute(
         repricing_data.previous_readings_stmt(benchmark.hotel_ids, check_in, check_out)
     )).all())
+    return repricing_data.with_sold_out(
+        benchmark,
+        (await session.execute(repricing_data.full_hotels_stmt(
+            benchmark.hotel_ids, check_in, datetime.now(UTC)))).all(),
+        (await session.execute(repricing_data.last_sold_stmt(benchmark.hotel_ids, check_in))).all(),
+    )
 
 
 async def _priced_rows(session, user, check_in: date, check_out: date, adults: int):

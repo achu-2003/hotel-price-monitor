@@ -138,7 +138,8 @@
       {{ board_note(p.their_board or r.benchmark_meal_plan) }}
       <br><span class="muted">{{ p.benchmark_entry.room }}</span>
       {{ other_hotel_note(p) }}
-      <br><span class="muted">− {{ money(r.benchmark_undercut) }} → {{ money(p.wanted) }}</span>
+      <br><span class="muted">− {{ money(r.benchmark_undercut) }}{% if p.demand_pct %}, +{{ '%g'|format(p.demand_pct|float) }}%{% endif %} → {{ money(p.wanted) }}</span>
+      {% if p.demand_note %}<br><span class="muted demand">{{ p.demand_note }}</span>{% endif %}
     {% endif %}
   </td>
   <td class="num proposed">
@@ -257,7 +258,7 @@
           {% if p.benchmark_entry is defined and p.benchmark_entry %}
             <br><span class="muted">{{ p.benchmark_entry.room }}</span>
             {{ other_hotel_note(p) }}
-            <br><span class="muted">− {{ money(settings.benchmark_undercut) }} → {{ money(p.wanted) }}</span>
+            <br><span class="muted">− {{ money(settings.benchmark_undercut) }}{% if p.demand_pct %}, +{{ '%g'|format(p.demand_pct|float) }}%{% endif %} → {{ money(p.wanted) }}</span>
           {% endif %}
           {% if p.demand_note %}<br><span class="muted demand">{{ p.demand_note }}</span>{% endif %}
         </td>

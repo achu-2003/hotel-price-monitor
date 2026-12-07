@@ -373,6 +373,16 @@ class Benchmark:
     #: off a price.
     copies_main: frozenset[int] = frozenset()
     main_channel: str | None = None
+    #: Followed hotels a reading of tonight, at most :data:`STALE_AFTER` old,
+    #: says are SOLD OUT: ``{hotel_id: site name}``. A site that is full
+    #: lists no rooms at all, so tonight's rows cannot say it; the check run
+    #: can (``CheckRun.sold_out``). See :func:`_sold_out_lift`.
+    full: Mapping[int, str] = field(default_factory=dict)
+    #: Their last ON-SALE price of each room, from the most recent night
+    #: within :data:`LAST_SOLD_NIGHTS` that had one:
+    #: ``{(hotel_id, normalized room name, board): Competitor}``, on the
+    #: run's tax basis. What a sold-out lift is anchored on.
+    last_sold: Mapping[tuple[int, str, str | None], "Competitor"] = field(default_factory=dict)
 
     def followed(self, room_type_id: int) -> tuple[int, str]:
         """``(hotel_id, name)`` of the hotel this room of ours follows."""
@@ -735,6 +745,56 @@ def _elsewhere(theirs: dict, hotel_id: int, our_source: int | None, room_name: s
     return min(rooms, key=lambda c: c.price, default=None)
 
 
+#: How far back a sold-out lift looks for the followed room's last on-sale
+#: price. Past this the price is too old to say what they charge.
+LAST_SOLD_NIGHTS = 14
+
+
+def _sold_out_lift(nights: dict, boards: list, benchmark: "Benchmark", hotel_id: int,
+                   room_name: str, now: datetime) -> tuple[Competitor, str | None, str] | None:
+    """``(anchor, its board, where it was seen full)`` when the followed room is sold out.
+
+    The owner's rule for a followed hotel that sells the room nowhere (7 Dec
+    2026): that is a full night, so lift -- by ``Rule.sold_out_pct`` -- off
+    THEIR last price for the room, less the gap. Ananthyam showed sold out
+    on Goibibo and took no bookings on Booking.com or Agoda, and the three
+    rooms following it sat held at whatever rate they had.
+
+    ANCHORED ON THEIR PRICE, NEVER OURS. A lift taken off our own rate is
+    a ratchet: each run would find the rate it wrote and add the lift again,
+    night after night while they stay full, which is exactly how stale
+    Goibibo readings walked RMS to 23k in November. Their last price does
+    not move while they are full, so neither does the target.
+
+    Only on EVIDENCE of a sell-out, read in the last :data:`STALE_AFTER`:
+    the named room shown unavailable tonight, or a check of the hotel that
+    said it is full (:attr:`Benchmark.full`). A room merely missing from
+    the page is not sold out -- it may be renamed, or the read may be bad.
+    The anchor is tonight's last shown price of the room when the site kept
+    it on the page, else its last on-sale price within
+    :data:`LAST_SOLD_NIGHTS` (:attr:`Benchmark.last_sold`). Neither: ``None``,
+    and the room is held as before.
+    """
+    key = normalize_room_name(room_name)
+    if not key:
+        return None
+    for board in boards:
+        shown_full = [c for by_hotel in nights[board][1].values()
+                      for c in (by_hotel.get(hotel_id) or [])
+                      if normalize_room_name(c.room) == key and c.sold_out
+                      and c.read_at is not None and now - c.read_at <= STALE_AFTER]
+        site = benchmark.full.get(hotel_id)
+        if not shown_full and site is None:
+            continue
+        anchor = (min(shown_full, key=lambda c: c.price) if shown_full
+                  else benchmark.last_sold.get((hotel_id, key, board)))
+        if anchor is None:
+            continue
+        where = "the room shows sold out" if shown_full else f"full on {site}"
+        return anchor, board, where
+    return None
+
+
 def usual_gaps_against(rows, *, own_hotel_id: int,
                        benchmark_hotel_id: int) -> dict[int, tuple[Decimal, int]]:
     """Where each of our rooms usually sits against ONE named hotel.
@@ -961,17 +1021,37 @@ def propose(rows, *, own_hotel_id: int, rule: Rule,
             # 2026). Boards in the same order as above, so a room compared on
             # breakfast still is when the breakfast rate exists elsewhere.
             their_site = None
+            boards_to_try = [their_board]
+            if (room_type_id not in room_boards and spare_board
+                    and spare_board != their_board and spare_board in nights):
+                boards_to_try.append(spare_board)
             if entry is None and their_room is not None and now is not None:
-                boards_to_try = [their_board]
-                if (room_type_id not in room_boards and spare_board
-                        and spare_board != their_board and spare_board in nights):
-                    boards_to_try.append(spare_board)
                 for a_board in boards_to_try:
                     entry = _elsewhere(nights[a_board][1], hotel_id, our_source, their_room,
                                        now, STALE_AFTER)
                     if entry is not None:
                         their_board, their_site = a_board, entry.source_id
                         break
+            # SOLD OUT EVERYWHERE: LIFT, ANCHORED ON THEIR LAST PRICE (owner,
+            # 7 Dec 2026). See :func:`_sold_out_lift`.
+            lift = (_sold_out_lift(nights, boards_to_try, benchmark, hotel_id, their_room, now)
+                    if entry is None and their_room is not None and now is not None
+                    and rule.sold_out_pct else None)
+            if lift is not None:
+                anchor, anchor_board, where = lift
+                pct = rule.sold_out_pct
+                wanted = ((anchor.price - benchmark.undercut) * (1 + pct / 100)).quantize(Decimal("0.01"))
+                target, held, capped = guard(our_price, wanted, rule)
+                proposals.append(Proposal(
+                    **{**base, "sold_out": (hotel,)}, market=anchor.price, target=target,
+                    held=held, capped=capped, wanted=wanted, benchmark=hotel,
+                    benchmark_entry=anchor, exact=True, demand_pct=pct,
+                    demand_note=(f"{hotel} is sold out tonight ({where}): their last "
+                                 f"\"{their_room}\" price, less the gap, +{_pct(pct)}%"),
+                    their_board=anchor_board if anchor_board != board else None,
+                    their_site_id=(anchor.source_id if anchor.source_id != our_source else None),
+                ))
+                continue
             if entry is None:
                 # Deliberately one reason and not two. "No room of that tier"
                 # and "no room of that tier on the site we are priced on" are

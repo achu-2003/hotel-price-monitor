@@ -127,9 +127,14 @@ def _complete(session, owner_user_id: int, benchmark, lane: data.Lane,
     benchmark = data.with_pair_hotels(benchmark, lane.hotels, session.execute(
         data.pair_hotels_stmt(owner_user_id, lane.hotels.values())
     ).all() if lane.hotels else [])
-    return data.with_previous(benchmark, session.execute(
+    benchmark = data.with_previous(benchmark, session.execute(
         data.previous_readings_stmt(benchmark.hotel_ids, check_in, check_out)
     ).all())
+    return data.with_sold_out(
+        benchmark,
+        session.execute(data.full_hotels_stmt(benchmark.hotel_ids, check_in, datetime.now(UTC))).all(),
+        session.execute(data.last_sold_stmt(benchmark.hotel_ids, check_in)).all(),
+    )
 
 
 def own_hotel_id(session, owner_user_id: int) -> int | None:
