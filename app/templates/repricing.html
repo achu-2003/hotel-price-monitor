@@ -804,7 +804,10 @@
               {% elif c.by_tier %}
                 <span class="muted">{{ c.hotel or 'the market' }}'s room of the same tier (no rooms paired here)</span>
               {% else %}
+                {% set hint = suggested.get((c.channel, row.room_id)) if suggested is defined else none %}
                 <span class="muted">not paired</span>
+                {% if hint %}<br><span class="suggested">suggested: <strong>{{ hint.their_room }}</strong> at {{ hint.hotel }}</span>
+                  <br><span class="muted">usually {{ money(hint.price) }} there · {{ hint.why }}</span>{% endif %}
               {% endif %}
             </td>
           {% endfor %}
@@ -812,6 +815,16 @@
       {% endfor %}
     </tbody>
   </table>
+  {% if suggested %}
+    {#- One press pairs every suggestion above (app.services.auto_pairing).
+        A room with automatic on starts moving on the next run, so the
+        confirm says so. -#}
+    <form class="api-form" data-endpoint="/api/v1/repricing/pairs/fill" data-method="POST"
+          data-confirm="Pair {{ suggested|length }} room{{ 's' if suggested|length != 1 }} as suggested? A room with automatic on will be priced against its new pair from the next run.">
+      <button type="submit">Pair the unpaired rooms ({{ suggested|length }})</button>
+      <span class="form-status" role="status"></span>
+    </form>
+  {% endif %}
 </section>
 {% endif %}
 <section class="repricing-section">

@@ -128,6 +128,34 @@ async def replace_settings(payload: RepricingSettingsIn, request: Request, sessi
     return _settings_out(row)
 
 
+@router.post("/pairs/fill")
+async def fill_unpaired(request: Request, session: DbSession, user: CurrentUser):
+    """Pair every unpaired room on every website, as the page suggests.
+
+    See :mod:`app.services.auto_pairing`. The pairs are saved like any
+    the owner chose by hand and can be changed the same way.
+    """
+    from app.services import auto_pairing
+    from app.services.dates import local_today
+
+    settings = await _settings(session, user)
+    rules = (await session.scalars(select(RepricingChannelRule).where(
+        RepricingChannelRule.owner_user_id == user.id))).all()
+    picks = await auto_pairing.for_owner(session, user.id, settings, rules,
+                                         local_today(get_settings().timezone))
+    saved = auto_pairing.save(settings, rules, picks)
+    await record_audit(
+        session, user=user, action="update", entity="repricing_pairs", entity_id=user.id,
+        before=None, after={"paired": [
+            {"channel": p.channel, "room": p.room, "hotel": p.hotel, "theirs": p.their_room,
+             "why": p.why} for p in picks]},
+        request=request,
+    )
+    await session.commit()
+    return {"paired": saved, "rooms": [f"{p.room} on {p.channel}: {p.their_room} at {p.hotel}"
+                                        for p in picks]}
+
+
 @router.put("/automatic", response_model=RepricingSettingsOut)
 async def set_automatic(payload: AutomaticIn, request: Request, session: DbSession, user: CurrentUser):
     """Turn the rule loose, or take it back.

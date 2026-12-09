@@ -658,6 +658,6 @@ def pairing_overview(rooms, mappings: Mapping, lanes, hotel_names: Mapping[int, 
                 by_tier=not lane.pairs,
                 main_channel=main_channel,
             ))
-        out.append(SimpleNamespace(room=room.name, rms_room=mapping.rms_room,
+        out.append(SimpleNamespace(room_id=room.id, room=room.name, rms_room=mapping.rms_room,
                                    enabled=bool(mapping.is_enabled), sites=cells))
     return out

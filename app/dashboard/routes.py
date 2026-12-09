@@ -43,6 +43,7 @@ from sqlalchemy.exc import ProgrammingError
 from app.adapters.engines import known_engines
 from app.api.deps import SESSION_COOKIE, DbSession
 from app.config import get_settings
+from app.services import auto_pairing
 from app.core.logging import get_logger
 from app.core.ratelimit import pace_gap
 from app.core.security import decode_token
@@ -3270,6 +3271,9 @@ async def repricing_page(request: Request, user: DashUser, session: DbSession):
         {c.id: c.name for c in competitors}, benchmark.name if benchmark else None,
         settings.channel,
     )
+    # A room unpaired on a website gets a suggested pair, saved by one press.
+    suggested = {(p.channel, p.room_type_id): p for p in await auto_pairing.for_owner(
+        session, user.id, settings, channel_rules, local_today(get_settings().timezone))}
 
     # The model's latest opinion per room for tonight. SHOWN, NEVER USED:
     # nothing on this page or in the run reads it back into a proposal.
@@ -3313,7 +3317,7 @@ async def repricing_page(request: Request, user: DashUser, session: DbSession):
         competitors=competitors, benchmark=benchmark, benchmark_rooms=benchmark_rooms,
         check_in=check_in, latest_rms=latest_rms, advice=advice, ai_wanted=ai_wanted,
         channel_rms=channel_rms,
-        never_listed=never_listed, lanes=lanes, pairings=pairings, lane_sources=lane_sources, unruled_channels=unruled_channels,
+        never_listed=never_listed, lanes=lanes, pairings=pairings, suggested=suggested, lane_sources=lane_sources, unruled_channels=unruled_channels,
         # Every site by id, switched off or not: a row followed on another
         # site names it (Proposal.their_site_id).
         site_names=dict((await session.execute(select(Source.id, Source.display_name))).all()),
