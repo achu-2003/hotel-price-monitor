@@ -619,3 +619,45 @@ def auto_changes_on_stmt(owner_user_id: int, day: date, tz: str = "Asia/Kolkata"
         RepricingAction.mode == "auto", RepricingAction.status == APPLIED,
         RepricingAction.created_at >= start, RepricingAction.created_at < end,
     )
+
+
+def pairing_overview(rooms, mappings: Mapping, lanes, hotel_names: Mapping[int, str],
+                     benchmark_name: str | None, main_channel: str) -> list[SimpleNamespace]:
+    """Every room of ours, and on each website the room it follows: one grid.
+
+    The pairs live in each website's settings, folded away and one site at a
+    time, so "which of Sterling's rooms does our Family Suite follow on
+    Goibibo?" took opening three panels. This reads them all into rows of
+    ``room``, ``rms_room`` and ``sites`` -- one cell per lane, in ``lanes``
+    order -- for a page that only shows them.
+
+    ``lanes`` are :class:`Lane` objects, the main one first. A cell is
+    ``SimpleNamespace(theirs, hotel, board, read_as, copies_main)``;
+    ``theirs`` None means not paired: that room is left alone on that site,
+    unless the lane pairs no room at all, when the rule takes the benchmark's
+    room of the same tier (``by_tier``, see :func:`repricing.propose`).
+    A pair naming a hotel no longer offered still shows, with ``hotel``
+    None, rather than being reported as the benchmark.
+    """
+    out = []
+    for room in rooms:
+        mapping = mappings.get(room.id)
+        if mapping is None:
+            continue
+        cells = []
+        for lane in lanes:
+            hotel_id = lane.hotels.get(room.id)
+            cells.append(SimpleNamespace(
+                channel=lane.channel,
+                theirs=lane.pairs.get(room.id),
+                hotel=hotel_names.get(hotel_id) if hotel_id else benchmark_name,
+                other_hotel=bool(hotel_id),
+                board=lane.boards.get(room.id),
+                read_as=lane.ours.get(room.id),
+                copies_main=room.id in lane.copies_main,
+                by_tier=not lane.pairs,
+                main_channel=main_channel,
+            ))
+        out.append(SimpleNamespace(room=room.name, rms_room=mapping.rms_room,
+                                   enabled=bool(mapping.is_enabled), sites=cells))
+    return out

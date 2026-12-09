@@ -198,6 +198,12 @@ class Proposal:
     #: ``our_price`` and ``target`` include tax, so the RMS rate is worked
     #: out on the pre-tax figures (see :func:`to_rms`).
     with_tax: bool = False
+    #: SHOWN ON A HELD ROW ONLY: who this room follows, and their price
+    #: tonight if they have one (:func:`their_side`). A room of ours that is
+    #: not on sale used to read "—" in every column, so the page said
+    #: nothing about which room it is paired with or what that room costs.
+    #: Never read by the run: a held row writes nothing.
+    their_side: "TheirSide | None" = None
 
     @property
     def change_pct(self) -> float | None:
@@ -963,8 +969,12 @@ def propose(rows, *, own_hotel_id: int, rule: Rule,
                                       held="the room's name states no tier, so it has no market"))
             continue
         if our_price is None:
-            proposals.append(Proposal(**base, market=None, target=None,
-                                      held="no price of ours on sale tonight to move from"))
+            proposals.append(Proposal(
+                **base, market=None, target=None,
+                held="no price of ours on sale tonight to move from",
+                their_side=their_side(rows, own_hotel_id, benchmark, room_type_id, room_name,
+                                      entries[0][0].source_id),
+            ))
             continue
 
         # PRICED OFF ONE HOTEL. Before the min_competitors gate on purpose:
@@ -983,6 +993,7 @@ def propose(rows, *, own_hotel_id: int, rule: Rule,
                     proposals.append(Proposal(
                         **base, market=None, target=None, benchmark=hotel,
                         held=f"not paired with a room of {hotel}'s",
+                        their_side=TheirSide(hotel=hotel, room=None),
                     ))
                     continue
 
@@ -1211,10 +1222,55 @@ def copies_main_reason(main_channel: str | None) -> str:
             f"rows), so the {main} rule above moves it; nothing is written to this row")
 
 
+@dataclass(frozen=True)
+class TheirSide:
+    """The room a held row of ours follows, for the page: see :func:`their_side`."""
+    hotel: str
+    #: Their room's name: the pair's, or the tier match's when the lane pairs
+    #: nothing. ``None`` when the lane pairs rooms and not this one.
+    room: str | None
+    #: Their price tonight on our site, or ``None`` when they show none.
+    entry: Competitor | None = None
+    board: str | None = None
+
+
+def their_side(rows, own_hotel_id: int, benchmark: "Benchmark | None", room_type_id: int,
+               room_name: str, source_id: int | None) -> TheirSide | None:
+    """Who one room of ours follows and what they ask tonight, for a held row.
+
+    The same pairing and the same lookups as :func:`propose` (the pair, else
+    the tier; the lane's board, then its fallback; on our site only), so the
+    page names the room the rule WOULD compare with once ours is on sale.
+    Display only: nothing is proposed from it.
+    """
+    if benchmark is None or room_type_id in benchmark.copies_main:
+        return None
+    hotel_id, hotel = benchmark.followed(room_type_id)
+    their_room = benchmark.room_pairs.get(room_type_id) if benchmark.room_pairs else None
+    if benchmark.room_pairs and their_room is None:
+        return TheirSide(hotel=hotel, room=None)
+    boards = [benchmark.room_boards.get(room_type_id, benchmark.meal_plan)]
+    if (room_type_id not in benchmark.room_boards and benchmark.fallback_board
+            and benchmark.fallback_board not in boards):
+        boards.append(benchmark.fallback_board)
+    tier = classify(room_name)
+    for board in boards:
+        theirs = _night(rows, own_hotel_id, with_tax=benchmark.with_tax, meal_plan=board,
+                        previous=benchmark.previous)[1]
+        entry = (_benchmark_room(theirs, hotel_id, source_id, their_room) if their_room
+                 else _benchmark_entry(theirs.get(tier, {}), hotel_id, source_id))
+        if entry is not None:
+            return TheirSide(hotel=hotel, room=their_room or entry.room, entry=entry, board=board)
+    return TheirSide(hotel=hotel, room=their_room)
+
+
 def with_unread_rooms(proposals: list[Proposal], rooms: Mapping[int, str],
                       site: str | None = None,
                       copies_main: frozenset[int] | set[int] = frozenset(),
-                      main_channel: str | None = None) -> list[Proposal]:
+                      main_channel: str | None = None, *,
+                      rows=(), own_hotel_id: int | None = None,
+                      benchmark: "Benchmark | None" = None,
+                      source_id: int | None = None) -> list[Proposal]:
     """``proposals`` plus a held row for each of ``rooms`` that has none.
 
     propose() only sees rooms the site showed tonight, so a mapped room the
@@ -1225,6 +1281,10 @@ def with_unread_rooms(proposals: list[Proposal], rooms: Mapping[int, str],
 
     Shown, never written: a held proposal is skipped by the run, and the
     worker does not call this.
+
+    Given tonight's ``rows`` and the lane's ``benchmark`` and ``source_id``,
+    each held row also carries who the room follows and their price
+    (:func:`their_side`), so a sold-out room of ours still shows its pair.
     """
     have = {p.room_type_id for p in proposals}
     where = f" on {site}" if site else ""
@@ -1238,6 +1298,8 @@ def with_unread_rooms(proposals: list[Proposal], rooms: Mapping[int, str],
             our_price=None, our_note=None, competitors=(), market=None, target=None,
             held=(copies_main_reason(main_channel) if room_type_id in copies_main
                   else f"not on sale tonight{where}: the site showed no price for this room"),
+            their_side=(their_side(rows, own_hotel_id, benchmark, room_type_id, name, source_id)
+                        if own_hotel_id is not None and room_type_id not in copies_main else None),
         ))
     return proposals + sorted(extra, key=lambda p: (p.tier_label, p.room_name))
 

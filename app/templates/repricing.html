@@ -121,6 +121,25 @@
   {%- if room_type_id in rule.room_auto_off(settings, channel) %} <span class="muted auto-off-note">only when you press Apply: automatic is off for this room</span>{% endif -%}
 {% endmacro %}
 
+{#
+  A HELD ROW STILL SAYS WHO IT FOLLOWS. A room of ours not on sale tonight
+  read "—" here, so the page hid which room it is paired with and what that
+  room costs; repricing.their_side fills it in. Shown only: nothing is
+  proposed from it.
+#}
+{% macro their_side_cell(p) %}
+  {%- set t = p.their_side if p.their_side is defined else none -%}
+  {%- if t -%}
+    {%- if t.entry -%}{{ money(t.entry.price) }}{{ board_note(t.board) }}{%- else -%}—{%- endif -%}
+    {%- if t.room -%}
+      <br><span class="muted">{{ t.room }}{% if benchmark is defined and benchmark and t.hotel != benchmark.name %}, at {{ t.hotel }}{% endif %}</span>
+      {%- if not t.entry %}<br><span class="muted">not on sale at {{ t.hotel }} tonight</span>{% endif -%}
+    {%- else -%}
+      <br><span class="muted">not paired</span>
+    {%- endif -%}
+  {%- else -%}—{%- endif -%}
+{% endmacro %}
+
 {% macro lane_cells(L, p) %}
   {% set r = L.rule %}
   {% set m = mappings.get(p.room_type_id) %}
@@ -133,7 +152,7 @@
     {% if m %}{{ room_auto_button(p.room_type_id, p.room_name, r.channel) }}{% endif %}</td>
   <td class="num">{% if p.our_price is not none %}{{ money(p.our_price) }}{% if p.our_note %} <em class="muted">{{ p.our_note }}</em>{% endif %}{{ board_note(p.board, (p.their_board or r.benchmark_meal_plan) if p.benchmark_entry else none) }}{% else %}—{% endif %}</td>
   <td class="num market">
-    {% if p.market is not none %}{{ money(p.market) }}{% else %}—{% endif %}
+    {% if p.market is not none %}{{ money(p.market) }}{% else %}{{ their_side_cell(p) }}{% endif %}
     {% if p.benchmark_entry %}
       {{ board_note(p.their_board or r.benchmark_meal_plan) }}
       <br><span class="muted">{{ p.benchmark_entry.room }}</span>
@@ -246,7 +265,7 @@
         <td>{{ p.tier_label }}</td>
         <td class="num">{% if p.our_price is not none %}{{ money(p.our_price) }}{% if p.our_note %} <em class="muted">{{ p.our_note }}</em>{% endif %}{{ board_note(p.board, (p.their_board or settings.benchmark_meal_plan) if p.benchmark_entry is defined and p.benchmark_entry else none) }}{% else %}—{% endif %}</td>
         <td class="num market">
-          {% if p.market is not none %}{{ money(p.market) }}{% else %}—{% endif %}
+          {% if p.market is not none %}{{ money(p.market) }}{% else %}{{ their_side_cell(p) }}{% endif %}
           {% if p.benchmark_entry is defined and p.benchmark_entry %}{{ board_note(p.their_board or settings.benchmark_meal_plan) }}{% endif %}
           {% if p.usual_gap is not none %}
             <br><span class="muted">we usually sit {{ '%+.0f'|format((p.usual_gap - 1) * 100) }}%</span>
@@ -753,6 +772,48 @@
   this bites a third time, move the controls to /settings rather than back
   onto this page.
 #}
+{% if pairings %}
+<section class="repricing-section">
+  <h2>Who each room follows</h2>
+  <p class="muted">
+    On each website, the room each of yours is priced against: that room's price, less the gap,
+    is your proposed price there. A room not paired on a website is left alone there.
+    Change a pair under that website's settings above.
+  </p>
+  <table class="grid pairings">
+    <thead>
+      <tr>
+        <th>Your room</th>
+        <th>RMS room</th>
+        {% for c in pairings[0].sites %}<th>{{ c.channel }}</th>{% endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in pairings %}
+        <tr{% if not row.enabled %} class="muted"{% endif %}>
+          <td><strong>{{ row.room }}</strong>{% if not row.enabled %}<br><span class="muted">repricing off</span>{% endif %}</td>
+          <td>{{ row.rms_room }}</td>
+          {% for c in row.sites %}
+            <td>
+              {% if c.copies_main %}
+                <span class="muted">shows our {{ c.main_channel }} price</span>
+              {% elif c.theirs %}
+                <strong>{{ c.theirs }}</strong><br>
+                <span class="muted">{% if c.hotel %}at {{ c.hotel }}{% else %}at a hotel no longer tracked{% endif %}{% if c.board %} · on {{ c.board|lower }}{% endif %}</span>
+                {% if c.read_as %}<br><span class="muted">ours read as "{{ c.read_as }}"</span>{% endif %}
+              {% elif c.by_tier %}
+                <span class="muted">{{ c.hotel or 'the market' }}'s room of the same tier (no rooms paired here)</span>
+              {% else %}
+                <span class="muted">not paired</span>
+              {% endif %}
+            </td>
+          {% endfor %}
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
 <section class="repricing-section">
   <h2>Room mapping</h2>
   <p class="muted">

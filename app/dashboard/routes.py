@@ -3102,7 +3102,10 @@ async def repricing_page(request: Request, user: DashUser, session: DbSession):
         shown_rooms, never_listed = repricing_data.split_never_listed(
             {rt: name for rt, name in mapped_rooms.items() if rt not in have},
             repricing_data.main_lane(settings), listed, room_names)
-        proposals = repricing_rule.with_unread_rooms(proposals, shown_rooms, settings.channel)
+        proposals = repricing_rule.with_unread_rooms(
+            proposals, shown_rooms, settings.channel,
+            rows=rows, own_hotel_id=own.id, benchmark=rule_benchmark,
+            source_id=repricing_data.main_lane(settings).source_id)
 
     # The last RMS reading per rate row, so the page can show the RMS
     # number a proposal would become without opening a browser.
@@ -3210,8 +3213,9 @@ async def repricing_page(request: Request, user: DashUser, session: DbSession):
             lane_benchmark = await _complete_benchmark(
                 session, user.id, repricing_data.lane_benchmark(bench_row, lane, settings.channel), lane,
                 check_in, check_out)
+            lane_rows = repricing_data.lane_rows(all_rows, own.id, lane, {r.id: r.name for r in rooms})
             lane_proposals = repricing_rule.propose(
-                repricing_data.lane_rows(all_rows, own.id, lane, {r.id: r.name for r in rooms}),
+                lane_rows,
                 own_hotel_id=own.id,
                 rule=repricing_rule.Rule.from_row(settings),
                 room_type_ids={rt for rt, m in mappings.items() if m.is_enabled} or None,
@@ -3226,7 +3230,9 @@ async def repricing_page(request: Request, user: DashUser, session: DbSession):
                 lane, listed, room_names)
             lane_proposals = repricing_rule.with_unread_rooms(
                 lane_proposals, lane_rooms,
-                lane.channel, copies_main=lane.copies_main, main_channel=settings.channel)
+                lane.channel, copies_main=lane.copies_main, main_channel=settings.channel,
+                rows=lane_rows, own_hotel_id=own.id, benchmark=lane_benchmark,
+                source_id=lane.source_id)
             # The names to pair with, as this site writes them: ours and the
             # benchmark's, from what it has shown over the last fortnight.
             async def names_on_site(hotel_id: int) -> list[str]:
@@ -3256,6 +3262,14 @@ async def repricing_page(request: Request, user: DashUser, session: DbSession):
         select(Source).where(Source.is_enabled.is_(True)).order_by(Source.display_name)
     )).all()
     unruled_channels = [c for c in other_channels if c not in {r.channel for r in channel_rules}]
+    # Who every room follows on every website, read back from the pairs the
+    # sections above use, so the page answers it in one table.
+    pairings = repricing_data.pairing_overview(
+        rooms, mappings,
+        [repricing_data.main_lane(settings)] + [repricing_data.extra_lane(r) for r in channel_rules],
+        {c.id: c.name for c in competitors}, benchmark.name if benchmark else None,
+        settings.channel,
+    )
 
     # The model's latest opinion per room for tonight. SHOWN, NEVER USED:
     # nothing on this page or in the run reads it back into a proposal.
@@ -3299,7 +3313,7 @@ async def repricing_page(request: Request, user: DashUser, session: DbSession):
         competitors=competitors, benchmark=benchmark, benchmark_rooms=benchmark_rooms,
         check_in=check_in, latest_rms=latest_rms, advice=advice, ai_wanted=ai_wanted,
         channel_rms=channel_rms,
-        never_listed=never_listed, lanes=lanes, lane_sources=lane_sources, unruled_channels=unruled_channels,
+        never_listed=never_listed, lanes=lanes, pairings=pairings, lane_sources=lane_sources, unruled_channels=unruled_channels,
         # Every site by id, switched off or not: a row followed on another
         # site names it (Proposal.their_site_id).
         site_names=dict((await session.execute(select(Source.id, Source.display_name))).all()),
