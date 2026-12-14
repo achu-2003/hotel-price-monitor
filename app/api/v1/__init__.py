@@ -9,7 +9,7 @@ from __future__ import annotations
 from fastapi import APIRouter
 
 from app.api.v1 import (
-    auth, hotels, notifications, ops, price_feed, prices, rate_application, reader, repricing,
+    auth, enquiries, hotels, notifications, ops, price_feed, prices, rate_application, reader, repricing,
     sources, targets,
 )
 
@@ -26,5 +26,6 @@ api_router.include_router(rate_application.router)
 api_router.include_router(repricing.router)
 api_router.include_router(price_feed.router)
 api_router.include_router(reader.router)
+api_router.include_router(enquiries.router)
 
 __all__ = ["api_router"]

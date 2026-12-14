@@ -271,6 +271,31 @@ class Settings(BaseSettings):
     salesdaddy_api_key: SecretStr | None = None
     salesdaddy_webhook_secret: SecretStr | None = None
 
+    # ── room enquiries from Sales Daddy's "Book now" flow ────────────
+    # See app/services/booking_enquiry.py. All four are needed, and the
+    # webhook answers 404 until the secret and hotel are set, so a deployment
+    # that has not wired this up does not expose it.
+    #
+    # The secret is the one Sales Daddy shows for the webhook endpoint
+    # (Settings -> Developer API -> Webhooks). It signs differently from the
+    # delivery-status callback (X-Sales-Daddy-Signature over timestamp.body),
+    # hence a secret of its own.
+    salesdaddy_booking_webhook_secret: SecretStr | None = None
+    # The hotel these enquiries are for (our own property's id here). Sales
+    # Daddy does not say, and must not be able to choose.
+    salesdaddy_booking_hotel_id: int | None = None
+    # Only deliveries from this Sales Daddy workspace are read. The AGS
+    # workspace; empty accepts any workspace the signed secret came from.
+    salesdaddy_booking_workspace_id: str = ""
+    # A Sales Daddy API key with the "leads" scope, to read the answers off
+    # the lead and move it on. Empty falls back to salesdaddy_api_key, which
+    # belongs to the same company.
+    salesdaddy_leads_api_key: SecretStr | None = None
+    # The stage the lead is moved to once its enquiry is saved (a Sales Daddy
+    # status id). Moving it OFF "Room enquiry" is what lets the same guest's
+    # next "Book now" fire again: the automation only runs on a change.
+    salesdaddy_enquiry_received_status_id: str = ""
+
     # ── tonight's prices, fed to Sales Daddy's WhatsApp AI ───────────
     # The AI quotes only from Sales Daddy's own product list, so our hotel's
     # prices on each platform are PUT there whenever a fetch changes them --
@@ -346,6 +371,13 @@ class Settings(BaseSettings):
                 "Generate a real value — see .env.example for the command."
             )
         return v
+
+    @field_validator("salesdaddy_booking_hotel_id", mode="before")
+    @classmethod
+    def _blank_is_unset(cls, v):
+        # .env.example ships the line empty; "" must read as "not set", not
+        # stop the whole app from starting.
+        return None if isinstance(v, str) and not v.strip() else v
 
     @field_validator("default_currency")
     @classmethod

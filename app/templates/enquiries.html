@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}Enquiries · Hotel Price Monitor{% endblock %}
+
+{#
+  ROOM ENQUIRIES FROM WHATSAPP
+  ============================
+  A guest who taps "Book now" on the resort's WhatsApp and answers every
+  question arrives here, one row per stay. Half-finished chats never do:
+  only the flow's last step sends them. The status is for staff to track
+  the call back; nothing here touches RMS yet.
+#}
+
+{% block content %}
+<h1>Enquiries</h1>
+<p class="muted">
+  Room enquiries guests completed on WhatsApp ("Book now"), newest first.
+  Only guests who answered every question appear here.
+</p>
+
+<section>
+  <div class="scroll-x scroll-rows" data-rows="15">
+  <table class="grid">
+    <thead>
+      <tr>
+        <th>Received</th><th>Guest</th><th>Mobile</th><th>Room</th>
+        <th>Stay</th><th>Guests</th><th>Email</th><th>Address</th><th>Status</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for e in enquiries %}
+      <tr>
+        <td class="nowrap muted">{{ e.created_at|localtime('%d %b %H:%M') }}</td>
+        <td>{{ e.guest_name }}</td>
+        <td class="nowrap">
+          {{ e.mobile }}
+          {% if e.whatsapp and e.whatsapp != e.mobile %}
+            <div class="muted" title="The number they wrote from">WA {{ e.whatsapp }}</div>
+          {% endif %}
+        </td>
+        <td>{{ e.room }}</td>
+        <td class="nowrap">
+          {{ e.check_in.strftime('%d %b') }} → {{ e.check_out.strftime('%d %b %Y') }}
+          <div class="muted">{{ e.nights }} night{{ 's' if e.nights != 1 }}</div>
+        </td>
+        <td class="nowrap">
+          {{ e.adults }} adult{{ 's' if e.adults != 1 }}
+          {% if e.children %}, {{ e.children }} child{{ 'ren' if e.children != 1 }}{% endif %}
+        </td>
+        <td class="truncate" title="{{ e.email }}">{{ e.email }}</td>
+        <td class="truncate muted" title="{{ e.address }}">{{ e.address }}</td>
+        <td>
+          {% if is_admin %}
+          <select class="enquiry-status" data-enquiry-id="{{ e.id }}">
+            {% for s in statuses %}
+            <option value="{{ s }}" {{ 'selected' if s == e.status }}>{{ s|capitalize }}</option>
+            {% endfor %}
+          </select>
+          {% else %}
+            {{ e.status|capitalize }}
+          {% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="9" class="muted">No enquiries yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+{% endblock %}

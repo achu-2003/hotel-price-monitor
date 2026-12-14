@@ -14,6 +14,7 @@ from app.db.models.enums import (
     PriceBasis,
     UserRole,
 )
+from app.db.models.booking import ENQUIRY_STATUSES, BookingEnquiry
 from app.db.models.hotel import Hotel, HotelSource, RoomType, RoomTypeAlias, Source
 from app.db.models.monitoring import (
     AlertDefaults,
@@ -48,6 +49,8 @@ __all__ = [
     "AlertDefaults",
     "OFFER_KEY_LEN",
     "AuditLog",
+    "BookingEnquiry",
+    "ENQUIRY_STATUSES",
     "ChangeDirection",
     "CheckRun",
     "CheckRunStatus",

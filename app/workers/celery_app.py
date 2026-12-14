@@ -82,6 +82,8 @@ celery_app.conf.update(
         "notify.send": {"queue": "notify"},
         "notify.release_quiet_hours": {"queue": "notify"},
         "price_feed.push": {"queue": "notify"},
+        # Two calls to Sales Daddy and one insert; no browser.
+        "enquiries.ingest": {"queue": "http"},
         "monitor.dispatch_due_checks": {"queue": "http"},
         "maintenance.*": {"queue": "http"},
     },
@@ -181,6 +183,7 @@ celery_app.autodiscover_tasks(
         "app.workers.tasks_repair",
         "app.workers.tasks_repricing",
         "app.workers.tasks_price_feed",
+        "app.workers.tasks_enquiries",
     ],
     force=True,
 )

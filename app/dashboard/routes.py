@@ -47,6 +47,7 @@ from app.services import auto_pairing
 from app.core.logging import get_logger
 from app.core.ratelimit import pace_gap
 from app.core.security import decode_token
+from app.db.models import ENQUIRY_STATUSES, BookingEnquiry
 from app.db.models import (
     AlertDefaults,
     ChangeDirection,
@@ -2949,6 +2950,35 @@ def _people_not_just_numbers(recipients, assignments) -> list:
 
 
 # -- rate application ------------------------------------------------
+@router.get("/enquiries", response_class=HTMLResponse)
+async def enquiries_page(request: Request, user: DashUser, session: DbSession):
+    """Room enquiries guests finished on WhatsApp, newest first.
+
+    Only for hotels the viewer owns. Before migration 0038 has run the table
+    does not exist, and the page says there is nothing yet rather than 500.
+    """
+    if user is None:
+        return _redirect_to_login(request)
+    try:
+        rows = list(
+            (
+                await session.scalars(
+                    select(BookingEnquiry)
+                    .where(BookingEnquiry.hotel_id.in_(owned_hotel_ids(user)))
+                    .order_by(BookingEnquiry.created_at.desc())
+                    .limit(500)
+                )
+            ).all()
+        )
+    except ProgrammingError:
+        await session.rollback()
+        rows = []
+    return await _render(
+        request, user, session, "enquiries.html",
+        enquiries=rows, statuses=ENQUIRY_STATUSES,
+    )
+
+
 @router.get("/rate-application", response_class=HTMLResponse)
 async def rate_application_page(request: Request, user: DashUser, session: DbSession):
     """Where the owner's own rate is set, and the login that opens it.

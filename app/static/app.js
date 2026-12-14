@@ -843,6 +843,23 @@
     return { path: "/api/v1/errors/" + button.dataset.errorId + "/resolve", method: "POST" };
   });
 
+  // -- where a WhatsApp room enquiry has got to ---------------------------
+  document.querySelectorAll("select.enquiry-status").forEach(function (sel) {
+    let saved = sel.value;
+    sel.addEventListener("change", async function () {
+      sel.disabled = true;
+      const result = await api("/api/v1/enquiries/" + sel.dataset.enquiryId, "PATCH",
+                               { status: sel.value });
+      sel.disabled = false;
+      if (!result.ok) {
+        sel.value = saved;
+        window.alert(problemText(result));
+        return;
+      }
+      saved = sel.value;
+    });
+  });
+
   bindAction("button.resend-notification", function (button) {
     return {
       path: "/api/v1/notifications/" + button.dataset.notificationId + "/resend",
