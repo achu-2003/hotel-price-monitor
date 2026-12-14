@@ -238,6 +238,15 @@ def test_another_workspace_is_never_read(client, queued):
     assert queued == []
 
 
+@pytest.mark.parametrize("event", ["lead.created", "lead.status_changed", "message.received"])
+def test_an_ordinary_workspace_event_is_not_an_enquiry(client, queued, event):
+    # The endpoint also receives the workspace's plain events; a new lead
+    # carries a leadId but has answered nothing.
+    payload = {"event": event, "workspaceId": "ws-ags", "data": {"leadId": LEAD, "name": "Achu"}}
+    assert deliver(client, payload).json() == {"status": "ignored"}
+    assert queued == []
+
+
 def test_a_lead_id_that_is_not_a_uuid_is_ignored(client, queued):
     assert deliver(client, fired(lead_id="../../admin")).json() == {"status": "ignored"}
     assert queued == []

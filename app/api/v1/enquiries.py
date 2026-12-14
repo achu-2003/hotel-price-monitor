@@ -73,10 +73,17 @@ async def salesdaddy_enquiry_webhook(
         log.warning("enquiry_webhook_other_workspace", workspace=body.get("workspaceId"))
         return {"status": "ignored"}
 
+    # Only the "Room enquiry" automation's own delivery is an enquiry. An
+    # endpoint registered in Sales Daddy also receives the workspace's plain
+    # events (lead.created, message.received, ...) it subscribes to -- all of
+    # them when its list is empty -- and every new lead must not be read here
+    # as an enquiry and noted "NOT saved".
+    if body.get("event") != "automation.fired":
+        return {"status": "ignored"}
+
     data = body.get("data") if isinstance(body.get("data"), dict) else {}
     lead = data.get("lead") if isinstance(data.get("lead"), dict) else {}
-    # automation.fired carries lead.id; a plain lead.* event carries leadId.
-    lead_id = str(lead.get("id") or data.get("leadId") or "")
+    lead_id = str(lead.get("id") or "")
     if not _LEAD_ID.match(lead_id):
         log.warning("enquiry_webhook_no_lead", sd_event=body.get("event"))
         return {"status": "ignored"}
