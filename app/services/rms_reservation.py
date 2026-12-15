@@ -87,8 +87,13 @@ _FIELDS_JS = """() => [...document.querySelectorAll('input,select,button,textare
 #: holds a control that is not inside the label itself.
 _MARK_BY_LABEL_JS = """([label, mark]) => {
   const want = label.trim().toLowerCase();
-  const leaves = [...document.querySelectorAll('td,th,label,span,div,a')]
+  // Only inside Quick Quote: RMS keeps a New Reservation screen behind it
+  // with its own Arrival, Adults, Bkg Source rows (15 Dec 2026).
+  const root = document.querySelector('[data-hpm-root]') || document;
+  const find = r => [...r.querySelectorAll('td,th,label,span,div,a')]
     .filter(e => e.offsetParent !== null && (e.innerText || '').trim().toLowerCase() === want);
+  let leaves = find(root);
+  if (!leaves.length && root !== document) leaves = find(document);
   for (const leaf of leaves) {
     let node = leaf;
     for (let i = 0; i < 5 && node; i++, node = node.parentElement) {
@@ -102,7 +107,8 @@ _MARK_BY_LABEL_JS = """([label, mark]) => {
       };
       // A real box first; a widget's wrapper only when there is no box.
       const controls = near('input:not([type=hidden]),select,textarea').concat(
-        near('[role=combobox],.k-dropdown,.k-widget,.ui-select-container,.dropdown-toggle'));
+        near('label.datePickerPlaceholder,.GridRow-Combo,[role=combobox],.k-dropdown,.k-widget,'
+             + '.ui-select-container,.dropdown-toggle'));
       if (controls.length) {
         const c = controls[0];
         document.querySelectorAll('[data-hpm="' + mark + '"]').forEach(x => x.removeAttribute('data-hpm'));
@@ -116,6 +122,49 @@ _MARK_BY_LABEL_JS = """([label, mark]) => {
   }
   return null;
 }"""
+
+#: Marks the Quick Quote window -- the nearest box around its Get Quote
+#: button that also holds the "Arrival" label -- so every later search stays
+#: inside it and never reaches the New Reservation screen behind.
+_MARK_ROOT_JS = """() => {
+  const btn = document.querySelector('button.getQuoteBtn')
+    || [...document.querySelectorAll('button,input,a')].find(b => (b.innerText || b.value || '').trim() === 'Get Quote');
+  if (!btn) return null;
+  const hasArrival = n => [...n.querySelectorAll('td,th,label,span,div,a')]
+    .some(e => e.offsetParent !== null && (e.innerText || '').trim() === 'Arrival');
+  document.querySelectorAll('[data-hpm-root]').forEach(x => x.removeAttribute('data-hpm-root'));
+  let root = btn.closest('.modal-content, .modal, [role=dialog]');
+  if (!root || !hasArrival(root)) {
+    root = btn.parentElement;
+    while (root && !hasArrival(root)) root = root.parentElement;
+    // Widen to the window that also holds the Room Type filter.
+    let wide = root;
+    while (wide && !wide.querySelector('.ms-choice')) wide = wide.parentElement;
+    if (wide && wide !== document.body && wide !== document.documentElement) root = wide;
+  }
+  if (!root) return null;
+  root.setAttribute('data-hpm-root', 'qq');
+  return {tag: root.tagName, cls: (root.className || '').toString().slice(0, 80)};
+}"""
+
+#: Every visible leaf text inside Quick Quote (or anywhere, for lists RMS
+#: draws at the end of the page), to see what a click made appear.
+_VISIBLE_TEXTS_JS = """() => [...document.querySelectorAll('li,label,span,div,a,td,option')]
+  .filter(e => e.offsetParent !== null && !e.querySelector('li,label,span,div,a,td'))
+  .map(e => (e.innerText || '').trim()).filter(t => t && t.length < 80)"""
+
+#: Marks the visible element whose own text is exactly ``text``, preferring
+#: the last (a list drawn on open is added at the end of the page).
+_MARK_TEXT_JS = """([text, mark]) => {
+  const hits = [...document.querySelectorAll('li,label,span,div,a,td,option')]
+    .filter(e => e.offsetParent !== null && !e.querySelector('li,label,span,div,a,td')
+                 && (e.innerText || '').trim() === text);
+  document.querySelectorAll('[data-hpm="' + mark + '"]').forEach(x => x.removeAttribute('data-hpm'));
+  if (!hits.length) return false;
+  hits[hits.length - 1].setAttribute('data-hpm', mark);
+  return true;
+}"""
+
 
 #: Options of whatever dropdown list is open now, wherever it is drawn.
 _OPEN_OPTIONS = (
@@ -369,6 +418,10 @@ def _put_text(frame, box, found: dict, label: str, text: str, run: QuoteRun) -> 
         except Exception as exc:  # noqa: BLE001
             run.details.setdefault("type_problems", {})[label] = str(exc).splitlines()[0][:200]
         frame.wait_for_timeout(800)
+        if not box.count():
+            # A date picker's box closes back into its label once typed in;
+            # the caller reads the label to see what took.
+            return text
         now = _value(box, found)
         if want in now or (not is_box and now):
             return now
@@ -396,20 +449,101 @@ def _value(box, found: dict) -> str:
         return ""
 
 
+_MONTH = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep",
+                                        "oct", "nov", "dec"), start=1)}
+
+
+def _shown_date(text: str) -> date | None:
+    """The date in "Tue, 15 Dec 2026 - 12:00 PM" (RMS's date labels)."""
+    m = re.search(r"(\d{1,2})[\s-]+([A-Za-z]{3})[a-z]*[\s-]+(\d{4})", text or "")
+    if not m or m.group(2).lower() not in _MONTH:
+        return None
+    try:
+        return date(int(m.group(3)), _MONTH[m.group(2).lower()], int(m.group(1)))
+    except ValueError:
+        return None
+
+
+def _date_forms(d: date) -> list[str]:
+    """The ways a date picker may write ``d``, longest first."""
+    day, dd = str(d.day), f"{d.day:02d}"
+    forms = [f"{d:%a}, {day} {d:%b %Y}", f"{d:%a}, {dd} {d:%b %Y}", f"{d:%a} {day} {d:%b %Y}",
+             f"{day} {d:%b %Y}", f"{dd} {d:%b %Y}", f"{dd}-{d:%b-%Y}", f"{day}-{d:%b-%Y}",
+             f"{dd}/{d:%m/%Y}", f"{day}/{d.month}/{d.year}", f"{d:%m}/{dd}/{d.year}", f"{d:%Y-%m-%d}",
+             f"{dd}.{d:%m.%Y}", f"{dd}/{d:%m/%y}"]
+    return list(dict.fromkeys(forms))
+
+
+def restyle_date(current: str, was: date | None, d: date) -> str:
+    """``current`` with its date (``was``) swapped for ``d``, in the same style and
+    keeping the time; else ``d`` the way Quick Quote's labels show dates."""
+    current = (current or "").strip()
+    if was is not None:
+        for old, new in zip(_date_forms(was), _date_forms(d), strict=True):
+            if old in current:
+                return current.replace(old, new, 1)
+    lead = r"^[A-Za-z]{3},?\s+\d{1,2}\s+[A-Za-z]{3}\s+\d{4}"
+    return re.sub(lead, _rms_date(d), current) if re.match(lead, current) else _rms_date(d)
+
+
+def _shows(text: str, d: date) -> bool:
+    return any(f in (text or "") for f in _date_forms(d))
+
+
+#: A Kendo or bootstrap date picker behind a box: set its date, keep its time.
+_PICKER_DATE_JS = """([sel, iso]) => {
+  const e = document.querySelector(sel), $ = window.jQuery;
+  if (!e || !$) return null;
+  const [y, m, d] = iso.split('-').map(Number);
+  const k = $(e).data('kendoDateTimePicker') || $(e).data('kendoDatePicker');
+  if (k) { const n = new Date(k.value() || new Date()); n.setFullYear(y, m - 1, d); k.value(n); k.trigger('change');
+           return e.value; }
+  const b = $(e).data('DateTimePicker');
+  if (b && window.moment) { const cur = b.date() || window.moment(); b.date(window.moment(cur).year(y).month(m - 1).date(d));
+                            return e.value; }
+  return null;
+}"""
+
+
 def _set_date(frame, label: str, d: date, run: QuoteRun) -> str:
+    """Quick Quote shows a date as a label; a click on it builds the picker's box."""
     found = _mark(frame, label)
     if not found:
         raise QuoteStepFailed(f"could not find the {label} box")
     run.details.setdefault("boxes", {})[label] = found
+    was = _shown_date(found["value"])
+    if found["tag"] == "LABEL":
+        _click_quick(frame.locator(found["selector"]))
+        frame.wait_for_timeout(1_200)
+        found = _mark(frame, label)
+        run.details["boxes"][f"{label} (picker)"] = found
+        if not found or found["tag"] == "LABEL":
+            raise QuoteStepFailed(f"clicked the {label} date but no date box opened")
     box = frame.locator(found["selector"])
     current = (_value(box, found) or found["value"]).strip()
-    # Keep RMS's time ("- 12:00 PM"): change only the date in front of it.
-    lead = r"^[A-Za-z]{3},?\s+\d{1,2}\s+[A-Za-z]{3}\s+\d{4}"
-    wanted = re.sub(lead, _rms_date(d), current) if re.match(lead, current) else _rms_date(d)
-    now = _put_text(frame, box, found, label, wanted, run)
-    if now and f"{d.day} {d:%b %Y}" not in now:
-        raise QuoteStepFailed(f"put {wanted!r} into {label} but it shows {now!r}")
-    return now or wanted
+    was = _shown_date(current) or was
+    now = None
+    if found["tag"] == "INPUT":
+        try:
+            now = frame.evaluate(_PICKER_DATE_JS, [found["selector"], d.isoformat()])
+        except Exception as exc:  # noqa: BLE001
+            run.details.setdefault("type_problems", {})[f"{label} picker"] = str(exc).splitlines()[0][:200]
+        if now is not None:
+            run.did(f"{label} (date picker)", now)
+    if not now or not _shows(now, d):
+        now = _put_text(frame, box, found, label, restyle_date(current, was, d), run)
+    try:
+        frame.locator(found["selector"]).press("Tab", timeout=3_000)
+    except Exception:  # noqa: BLE001 -- the box may already have closed into a label
+        pass
+    frame.wait_for_timeout(1_000)
+    after = _mark(frame, label)
+    shown = (after or {}).get("value") or now or ""
+    if after and after["tag"] in ("INPUT", "TEXTAREA"):
+        shown = _value(frame.locator(after["selector"]), after) or shown
+    if not _shows(shown, d):
+        raise QuoteStepFailed(f"set {label} to {_rms_date(d)} but it shows {shown!r}")
+    return shown
 
 
 def _set_number(frame, label: str, n: int, run: QuoteRun) -> str:
@@ -463,6 +597,159 @@ def _choose(frame, page, control, want: Callable[[list[str]], str | None], what:
                 frame.wait_for_timeout(800)
                 return pick
     raise QuoteStepFailed(f"{what}: opened the dropdown but no list of options appeared")
+
+
+#: The ▾ of the RMS combo a box belongs to.
+_COMBO_OPENER_JS = """sel => {
+  const e = document.querySelector(sel); if (!e) return null;
+  // From the parent: the filter box's own class ("RMSComboInput") says Combo too.
+  const combo = (e.parentElement && e.parentElement.closest('.GridRow-Combo, rms-combo-box, [class*=Combo]'))
+    || e.parentElement;
+  const o = combo.querySelector('.comboOpener');
+  document.querySelectorAll('[data-hpm="combo-open"]').forEach(x => x.removeAttribute('data-hpm'));
+  const input = e.tagName === 'INPUT' ? e : combo.querySelector('input.RMSComboInput, input');
+  document.querySelectorAll('[data-hpm="combo-input"]').forEach(x => x.removeAttribute('data-hpm'));
+  if (input) input.setAttribute('data-hpm', 'combo-input');
+  if (!o) return {opener: false, text: (combo.innerText || '').trim().slice(0, 60)};
+  o.setAttribute('data-hpm', 'combo-open');
+  return {opener: true, text: (combo.innerText || input && input.value || '').trim().slice(0, 60)};
+}"""
+
+
+def _texts(frame) -> list[str]:
+    try:
+        return frame.evaluate(_VISIBLE_TEXTS_JS)
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _new_texts(frame, before: set[str], seconds: int = 10) -> list[str]:
+    for _ in range(seconds):
+        frame.wait_for_timeout(1_000)
+        fresh = [t for t in dict.fromkeys(_texts(frame)) if t not in before]
+        if fresh:
+            return fresh
+    return []
+
+
+def _rms_combo(frame, found: dict, want: Callable[[list[str]], str | None], what: str,
+               run: QuoteRun) -> str:
+    """RMS's own combo box (a filter box and a ▾): open it, take the option by
+    its text from whatever list appeared."""
+    combo = frame.evaluate(_COMBO_OPENER_JS, found["selector"])
+    run.details.setdefault("combos", {})[what] = combo
+    before = set(_texts(frame))
+    if combo and combo.get("opener"):
+        _click_quick(frame.locator("[data-hpm='combo-open']"))
+    else:
+        _click_quick(frame.locator("[data-hpm='combo-input']"))
+    fresh = _new_texts(frame, before)
+    pick = want(fresh) if fresh else None
+    if pick is None:
+        # Some combos only list what matches what is typed.
+        box = frame.locator("[data-hpm='combo-input']")
+        try:
+            if not box.evaluate(_FOCUS_JS):
+                _click_quick(box)
+            frame.page.keyboard.press("Control+a")
+            frame.page.keyboard.type("Direct", delay=60)
+        except Exception as exc:  # noqa: BLE001
+            run.details.setdefault("type_problems", {})[what] = str(exc).splitlines()[0][:200]
+        fresh = _new_texts(frame, before) or fresh
+        pick = want(fresh) if fresh else None
+    run.details.setdefault("combo_lists", {})[what] = fresh[:60]
+    if pick is None:
+        raise QuoteStepFailed(f"{what}: the list showed none that fits"
+                              + (f": {', '.join(fresh[:25])}" if fresh else " (no list appeared)"))
+    if not frame.evaluate(_MARK_TEXT_JS, [pick, "combo-pick"]):
+        raise QuoteStepFailed(f"{what}: saw {pick!r} in the list but could not find it to click")
+    _click_quick(frame.locator("[data-hpm='combo-pick']"))
+    frame.wait_for_timeout(1_000)
+    after = frame.evaluate(_COMBO_OPENER_JS, found["selector"]) or {}
+    value = frame.locator("[data-hpm='combo-input']").input_value(timeout=3_000) \
+        if frame.locator("[data-hpm='combo-input']").count() else ""
+    if _norm(pick) not in _norm(value + " " + after.get("text", "")):
+        raise QuoteStepFailed(f"{what}: clicked {pick!r} but the box shows {value or after.get('text')!r}")
+    return pick
+
+
+#: A jQuery "multiple-select" filter (a hidden <select> and a button.ms-choice
+#: whose text is its name): its option texts.
+_MULTI_OPTIONS_JS = """name => {
+  const root = document.querySelector('[data-hpm-root]') || document;
+  const btn = [...root.querySelectorAll('button.ms-choice')].find(b => (b.innerText || '').trim() === name
+      || (b.closest('.ms-parent') && b.closest('.ms-parent').previousElementSibling
+          && (b.closest('.ms-parent').previousElementSibling.getAttribute('placeholder') || '') === name));
+  if (!btn) return null;
+  document.querySelectorAll('[data-hpm="ms-button"]').forEach(x => x.removeAttribute('data-hpm'));
+  btn.setAttribute('data-hpm', 'ms-button');
+  const parent = btn.closest('.ms-parent');
+  const select = parent && parent.previousElementSibling && parent.previousElementSibling.tagName === 'SELECT'
+    ? parent.previousElementSibling : null;
+  if (select) { document.querySelectorAll('[data-hpm="ms-select"]').forEach(x => x.removeAttribute('data-hpm'));
+                select.setAttribute('data-hpm', 'ms-select'); }
+  const opts = select ? [...select.options].map(o => ({text: (o.text || '').trim(), value: o.value}))
+    : [...parent.querySelectorAll('.ms-drop li label')].map(l => ({text: (l.innerText || '').trim(), value: ''}));
+  return {options: opts, button: (btn.innerText || '').trim()};
+}"""
+
+_MULTI_PICK_JS = """([text]) => {
+  const btn = document.querySelector('[data-hpm="ms-button"]'); if (!btn) return false;
+  const parent = btn.closest('.ms-parent');
+  const label = [...parent.querySelectorAll('.ms-drop li label')].find(l => (l.innerText || '').trim() === text);
+  if (!label) return false;
+  document.querySelectorAll('[data-hpm="ms-option"]').forEach(x => x.removeAttribute('data-hpm'));
+  label.setAttribute('data-hpm', 'ms-option');
+  const box = label.querySelector('input'); return box ? box.checked : null;
+}"""
+
+_MULTI_SET_JS = """value => {
+  const s = document.querySelector('[data-hpm="ms-select"]'), $ = window.jQuery;
+  if (!s) return false;
+  [...s.options].forEach(o => { o.selected = o.value === value; });
+  try { $(s).multipleSelect('setSelects', [value]); } catch (x) {}
+  try { $(s).trigger('change'); } catch (x) {}
+  try { const ev = document.createEvent('HTMLEvents'); ev.initEvent('change', true, true); s.dispatchEvent(ev); } catch (x) {}
+  try { $(s).multipleSelect('refresh'); } catch (x) {}
+  return true;
+}"""
+
+
+def _multi_select(frame, name: str, want: Callable[[list[str]], str | None], run: QuoteRun) -> str | None:
+    """Pick one option of a multiple-select filter; None if there is no such filter."""
+    info = frame.evaluate(_MULTI_OPTIONS_JS, name)
+    run.details.setdefault("multi_selects", {})[name] = info
+    if not info:
+        return None
+    texts = [o["text"] for o in info["options"] if o["text"]]
+    pick = want(texts)
+    if pick is None:
+        raise QuoteStepFailed(f"{name}: none of these fits: {', '.join(texts[:40])}")
+    value = next((o["value"] for o in info["options"] if o["text"] == pick), "")
+    _click_quick(frame.locator("[data-hpm='ms-button']"))
+    frame.wait_for_timeout(800)
+    checked = frame.evaluate(_MULTI_PICK_JS, [pick])
+    if checked is False:
+        _click_quick(frame.locator("[data-hpm='ms-option']")) if frame.locator("[data-hpm='ms-option']").count() \
+            else frame.evaluate(_MULTI_SET_JS, value)
+    elif checked is None or not checked:
+        _click_quick(frame.locator("[data-hpm='ms-option']"))
+    frame.wait_for_timeout(800)
+    # Close the list (a second press on the button, as a person would).
+    try:
+        if frame.locator(".ms-drop:visible").count():
+            _click_quick(frame.locator("[data-hpm='ms-button']"))
+    except Exception:  # noqa: BLE001
+        pass
+    frame.wait_for_timeout(800)
+    shown = frame.locator("[data-hpm='ms-button']").inner_text(timeout=3_000).strip()
+    if _norm(pick) not in _norm(shown):
+        frame.evaluate(_MULTI_SET_JS, value)
+        frame.wait_for_timeout(800)
+        shown = frame.locator("[data-hpm='ms-button']").inner_text(timeout=3_000).strip()
+    if _norm(pick) not in _norm(shown):
+        raise QuoteStepFailed(f"{name}: chose {pick!r} but the filter shows {shown!r}")
+    return pick
 
 
 def _booking_source(options: list[str]) -> str | None:
@@ -526,6 +813,9 @@ def quick_quote(page, run: QuoteRun, *, check_in: date, check_out: date, adults:
     qq_page, frame = _open_quick_quote(page, run)
     qq_page.set_viewport_size(_VIEWPORT)
     _settle(frame)
+    run.details["quick_quote_window"] = frame.evaluate(_MARK_ROOT_JS)
+    if not run.details["quick_quote_window"]:
+        raise QuoteStepFailed("Quick Quote opened but its window (around Get Quote) could not be told apart")
     run.details["quick_quote_fields"] = _fields(frame)
     run.did("open Quick Quote", "clicked ⊕; Quick Quote is open")
     _shoot(qq_page, run, "Quick Quote opened", tag)
@@ -550,12 +840,17 @@ def quick_quote(page, run: QuoteRun, *, check_in: date, check_out: date, adults:
         if not found:
             raise QuoteStepFailed("could not find the Bkg Source box")
         run.details.setdefault("boxes", {})["Bkg Source"] = found
+        if "RMSComboInput" in found["cls"] or found["tag"] == "DIV":
+            return _rms_combo(frame, found, _booking_source, f"Bkg Source: {BOOKING_SOURCE}", run)
         return _choose(frame, qq_page, frame.locator(found["selector"]), _booking_source,
                        f"Bkg Source: {BOOKING_SOURCE}", run)
 
     step("Bkg Source", source)
 
     def room_type() -> str:
+        picked = _multi_select(frame, "Room Type", lambda opts: room_choice(room, opts), run)
+        if picked is not None:
+            return picked
         control = _room_type_control(frame)
         if control is None:
             raise QuoteStepFailed("could not find the Room Type dropdown")
@@ -588,8 +883,12 @@ def quick_quote(page, run: QuoteRun, *, check_in: date, check_out: date, adults:
 #: take (the owner, 15 Dec: "click the last row" -- RACK TARIFF on AGS).
 _LAST_RATE_JS = """() => {
   const vis = e => e.offsetParent !== null;
-  const leaves = [...document.querySelectorAll('div,span,td,th')]
+  const root = document.querySelector('[data-hpm-root]') || document;
+  let leaves = [...root.querySelectorAll('div,span,td,th')]
     .filter(e => vis(e) && !e.querySelector('div,span,td,th') && (e.innerText || '').trim());
+  if (!leaves.some(e => e.innerText.trim() === 'Currency'))
+    leaves = [...document.querySelectorAll('div,span,td,th')]
+      .filter(e => vis(e) && !e.querySelector('div,span,td,th') && (e.innerText || '').trim());
   const head = leaves.find(e => e.innerText.trim() === 'Currency');
   if (!head) return null;
   const h = head.getBoundingClientRect();
@@ -598,8 +897,13 @@ _LAST_RATE_JS = """() => {
   if (!cells.length) return {rows: 0};
   cells.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
   const last = cells[cells.length - 1], lr = last.getBoundingClientRect();
+  // The grid is the smallest box holding both the header and the last row;
+  // a Reservation Details label on the same line is outside it.
+  const mid = r => (r.top + r.bottom) / 2;
+  let grid = head.parentElement;
+  while (grid && !grid.contains(last)) grid = grid.parentElement;
   const row = leaves.filter(e => { const r = e.getBoundingClientRect();
-    return Math.abs((r.top + r.bottom) / 2 - (lr.top + lr.bottom) / 2) < 6; })
+    return grid.contains(e) && Math.abs(mid(r) - mid(lr)) < 6; })
     .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
   document.querySelectorAll('[data-hpm="rate-row"]').forEach(x => x.removeAttribute('data-hpm'));
   row[0].setAttribute('data-hpm', 'rate-row');

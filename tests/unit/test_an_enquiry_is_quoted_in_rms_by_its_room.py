@@ -48,3 +48,17 @@ def test_rooms_wanted_is_one_until_the_guest_is_asked():
     assert _rooms_wanted({"number_of_rooms": "3"}) == 3
     assert _rooms_wanted({"How many rooms?": "2 rooms"}) == 2
     assert _rooms_wanted({"rooms": "lots"}) == 1
+
+
+def test_a_date_picker_keeps_its_own_style_and_time():
+    from datetime import date
+
+    from app.services.rms_reservation import _shown_date, restyle_date
+
+    was = _shown_date("Tue, 15 Dec 2026 - 12:00 PM")
+    assert was == date(2026, 12, 15)
+    to = date(2026, 12, 27)
+    assert restyle_date("Tue, 15 Dec 2026 - 12:00 PM", was, to) == "Sun, 27 Dec 2026 - 12:00 PM"
+    assert restyle_date("15/12/2026 12:00 PM", was, to) == "27/12/2026 12:00 PM"
+    assert restyle_date("15-Dec-2026", was, to) == "27-Dec-2026"
+    assert restyle_date("", None, to) == "Sun, 27 Dec 2026"
