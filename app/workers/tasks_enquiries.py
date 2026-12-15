@@ -156,7 +156,7 @@ def _rms_finish(enquiry_id: int, state_: str, message: str, run=None, details_pa
     return {"status": state_, "message": message}
 
 
-@shared_task(name="enquiries.rms_quote", ignore_result=True, soft_time_limit=420, time_limit=480)
+@shared_task(name="enquiries.rms_quote", ignore_result=True, soft_time_limit=660, time_limit=720)
 def rms_quote(enquiry_id: int) -> dict[str, Any]:
     import json
     from datetime import UTC, datetime
@@ -232,8 +232,12 @@ def rms_quote(enquiry_id: int) -> dict[str, Any]:
             return _rms_finish(enquiry_id, "failed", f"Could not sign in to RMS: {probe.message}", run, details)
         if run.details.get("failed"):
             done = "; ".join(f"{s['step']} ({s['detail']})" if s["detail"] else s["step"] for s in run.steps)
+            # What got in the way of a click, so the message alone can say why.
+            snags = "; ".join(f"{k}: {v.get('box', '')}"
+                              for k, v in (run.details.get("click_problems") or {}).items())
             return _rms_finish(enquiry_id, "failed",
-                               f"Stopped at: {run.details['failed']}. Done before that: {done or 'nothing'}.",
+                               f"Stopped at: {run.details['failed']}. Done before that: {done or 'nothing'}."
+                               + (f" Clicks that did not land: {snags}." if snags else ""),
                                run, details)
         picked = {s["step"]: s["detail"] for s in run.steps}
         return _rms_finish(

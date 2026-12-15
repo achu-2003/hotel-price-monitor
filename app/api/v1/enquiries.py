@@ -136,7 +136,7 @@ async def set_enquiry_status(
 
 #: A run older than this that never reported back died with its worker; the
 #: button works again rather than waiting forever.
-_RMS_STALE_SECONDS = 600
+_RMS_STALE_SECONDS = 780
 
 
 async def _owned_enquiry(session, user, enquiry_id: int) -> BookingEnquiry:

@@ -49,7 +49,15 @@ _VIEWPORT = {"width": 1800, "height": 1000}
 #: RMS draws its toolbar a while after the login lands, and much later while
 #: it says "Initializing System" (see ``rate_app_rms``).
 _STARTUP_SECONDS = 180
-_STEP_SECONDS = 20
+_STEP_SECONDS = 30
+#: How long one click may wait for its box to be visible and uncovered. The
+#: first run (15 Dec) timed out at 5 s on Arrival while Quick Quote was still
+#: settling, so each box now gets 15 s, then a forced click, then a typed-in value.
+_CLICK_MS = 15_000
+#: Quick Quote loads its lists (sources, room types) after it is drawn.
+_SETTLE_SECONDS = 30
+_BUSY_MASKS = (".k-loading-mask:visible, .blockUI:visible, .block-ui-overlay:visible, "
+               ".loading-overlay:visible, .spinner:visible, .kt-spinner:visible, [class*='loader']:visible")
 _STARTING_UP = "Initializing System"
 
 #: What the ⊕ link is likely to be called. Tried in order before falling
@@ -84,13 +92,25 @@ _MARK_BY_LABEL_JS = """([label, mark]) => {
   for (const leaf of leaves) {
     let node = leaf;
     for (let i = 0; i < 5 && node; i++, node = node.parentElement) {
-      const controls = [...node.querySelectorAll('input:not([type=hidden]),select,textarea,[role=combobox],.k-dropdown,.k-widget,.ui-select-container,.dropdown-toggle')]
-        .filter(c => c.offsetParent !== null && !leaf.contains(c));
+      // On a row like "Arrival [ ] Departure [ ]" every box is in the row:
+      // the label's own box is the first one AFTER the label.
+      const after = c => !!(leaf.compareDocumentPosition(c) & Node.DOCUMENT_POSITION_FOLLOWING);
+      const near = sel => {
+        const all = [...node.querySelectorAll(sel)].filter(c => c.offsetParent !== null && !leaf.contains(c));
+        const next = all.filter(after);
+        return next.length ? next : all.reverse();
+      };
+      // A real box first; a widget's wrapper only when there is no box.
+      const controls = near('input:not([type=hidden]),select,textarea').concat(
+        near('[role=combobox],.k-dropdown,.k-widget,.ui-select-container,.dropdown-toggle'));
       if (controls.length) {
+        const c = controls[0];
         document.querySelectorAll('[data-hpm="' + mark + '"]').forEach(x => x.removeAttribute('data-hpm'));
-        controls[0].setAttribute('data-hpm', mark);
-        return {tag: controls[0].tagName, cls: (controls[0].className || '').toString().slice(0, 80),
-                value: (controls[0].value || controls[0].innerText || '').toString().slice(0, 60)};
+        c.setAttribute('data-hpm', mark);
+        return {tag: c.tagName, cls: (c.className || '').toString().slice(0, 80),
+                value: (c.value || c.innerText || '').toString().slice(0, 60),
+                readonly: !!(c.readOnly || c.disabled),
+                html: c.outerHTML.slice(0, 300)};
       }
     }
   }
@@ -224,43 +244,145 @@ def _rms_date(d: date) -> str:
     return f"{d:%a}, {d.day} {d:%b %Y}"
 
 
-def _set_date(frame, label: str, d: date) -> str:
+def _settle(frame) -> None:
+    """Wait (up to ``_SETTLE_SECONDS``) for Quick Quote to stop loading."""
+    try:
+        frame.page.wait_for_load_state("networkidle", timeout=10_000)
+    except Exception:  # noqa: BLE001 -- Angular may poll forever; the mask check is the wait
+        pass
+    deadline = time.monotonic() + _SETTLE_SECONDS
+    while time.monotonic() < deadline:
+        try:
+            if not frame.locator(_BUSY_MASKS).count():
+                break
+        except Exception:  # noqa: BLE001
+            break
+        frame.wait_for_timeout(1_000)
+    frame.wait_for_timeout(1_500)
+
+
+#: What sits on top of a box's middle, when a click on it does not land.
+_BLOCKER_JS = """e => {
+  e.scrollIntoView({block: 'center'});
+  const r = e.getBoundingClientRect();
+  const top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+  return {w: Math.round(r.width), h: Math.round(r.height),
+          covered_by: top && top !== e && !e.contains(top) ? top.outerHTML.slice(0, 200) : ''};
+}"""
+
+#: Puts a value into a box the way a person's typing would end up: the
+#: value, then the events Angular and Kendo listen for.
+_PUT_VALUE_JS = """([e, v]) => {
+  e.removeAttribute('readonly');
+  const proto = e.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, 'value').set.call(e, v);
+  for (const t of ['input', 'keyup', 'change', 'blur']) e.dispatchEvent(new Event(t, {bubbles: true}));
+  try { if (window.jQuery) window.jQuery(e).trigger('change'); } catch (x) {}
+  return e.value;
+}"""
+
+
+def _describe(box) -> str:
+    try:
+        info = box.evaluate(_BLOCKER_JS)
+    except Exception as exc:  # noqa: BLE001
+        return f"(could not inspect it: {str(exc).splitlines()[0][:100]})"
+    bits = [f"{info['w']}x{info['h']} px"]
+    if info["covered_by"]:
+        bits.append(f"covered by {info['covered_by']}")
+    return ", ".join(bits)
+
+
+def _click(box, label: str, run: QuoteRun) -> bool:
+    """A normal click (15 s), else a forced one. False if neither landed."""
+    try:
+        box.scroll_into_view_if_needed(timeout=_CLICK_MS)
+        box.click(timeout=_CLICK_MS)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        run.details.setdefault("click_problems", {})[label] = {
+            "error": str(exc).splitlines()[0][:200], "box": _describe(box)}
+    try:
+        box.click(timeout=5_000, force=True)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _put_text(frame, box, found: dict, label: str, text: str, run: QuoteRun) -> str:
+    """Type ``text`` into the box; when typing cannot reach it, set it directly."""
+    typed = False
+    if _click(box, label, run):
+        try:
+            box.press("Control+a", timeout=5_000)
+            box.type(text, delay=30, timeout=10_000)
+            box.press("Tab", timeout=5_000)
+            typed = True
+        except Exception as exc:  # noqa: BLE001
+            run.details.setdefault("type_problems", {})[label] = str(exc).splitlines()[0][:200]
+    frame.wait_for_timeout(800)
+    now = _value(box, found)
+    if typed and text.split(" - ")[0].strip() in now:
+        return now
+    if found["tag"] not in ("INPUT", "TEXTAREA"):
+        if typed:
+            return now
+        raise QuoteStepFailed(f"could not type into the {label} box ({found.get('html', '')[:150]}; "
+                              f"{_describe(box)})")
+    try:
+        now = frame.evaluate("([sel, v]) => (" + _PUT_VALUE_JS + ")([document.querySelector(sel), v])",
+                             [found["selector"], text])
+        run.did(f"{label} (set directly)", "typing did not take, so the value was put in the box")
+    except Exception as exc:  # noqa: BLE001
+        raise QuoteStepFailed(f"could not fill the {label} box: {str(exc).splitlines()[0][:150]} "
+                              f"({found.get('html', '')[:150]}; {_describe(box)})") from exc
+    frame.wait_for_timeout(800)
+    return _value(box, found) or now
+
+
+def _value(box, found: dict) -> str:
+    try:
+        if found["tag"] in ("INPUT", "TEXTAREA", "SELECT"):
+            return box.input_value(timeout=5_000)
+        return box.inner_text(timeout=5_000)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _set_date(frame, label: str, d: date, run: QuoteRun) -> str:
     found = _mark(frame, label)
     if not found:
         raise QuoteStepFailed(f"could not find the {label} box")
+    run.details.setdefault("boxes", {})[label] = found
     box = frame.locator(found["selector"])
-    current = box.input_value(timeout=5_000) if found["tag"] in ("INPUT", "TEXTAREA") else found["value"]
+    current = (_value(box, found) or found["value"]).strip()
     # Keep RMS's time ("- 12:00 PM"): change only the date in front of it.
-    wanted = re.sub(r"^[A-Za-z]{3},?\s+\d{1,2}\s+[A-Za-z]{3}\s+\d{4}", _rms_date(d), current.strip()) \
-        if re.match(r"^[A-Za-z]{3},?\s+\d{1,2}\s+[A-Za-z]{3}\s+\d{4}", current.strip()) else _rms_date(d)
-    box.click(timeout=5_000)
-    box.press("Control+a")
-    box.type(wanted, delay=30)
-    box.press("Tab")
-    frame.wait_for_timeout(800)
-    now = box.input_value(timeout=5_000) if found["tag"] in ("INPUT", "TEXTAREA") else ""
+    lead = r"^[A-Za-z]{3},?\s+\d{1,2}\s+[A-Za-z]{3}\s+\d{4}"
+    wanted = re.sub(lead, _rms_date(d), current) if re.match(lead, current) else _rms_date(d)
+    now = _put_text(frame, box, found, label, wanted, run)
     if now and f"{d.day} {d:%b %Y}" not in now:
-        raise QuoteStepFailed(f"typed {wanted!r} into {label} but it shows {now!r}")
+        raise QuoteStepFailed(f"put {wanted!r} into {label} but it shows {now!r}")
     return now or wanted
 
 
-def _set_number(frame, label: str, n: int) -> None:
+def _set_number(frame, label: str, n: int, run: QuoteRun) -> str:
     found = _mark(frame, label)
     if not found:
         raise QuoteStepFailed(f"could not find the {label} box")
+    run.details.setdefault("boxes", {})[label] = found
     box = frame.locator(found["selector"])
-    box.click(timeout=5_000)
-    box.press("Control+a")
-    box.type(str(n), delay=30)
-    box.press("Tab")
-    frame.wait_for_timeout(500)
+    if found["tag"] == "SELECT":
+        box.select_option(label=str(n), timeout=_CLICK_MS)
+        return str(n)
+    return _put_text(frame, box, found, label, str(n), run)
 
 
 def _norm(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
 
 
-def _choose(frame, page, control, want: Callable[[list[str]], str | None], what: str) -> str:
+def _choose(frame, page, control, want: Callable[[list[str]], str | None], what: str,
+            run: QuoteRun) -> str:
     """Pick from a dropdown, whether it is a <select> or a drawn list.
 
     ``want`` is shown every option text and names the one to take (or None).
@@ -271,20 +393,28 @@ def _choose(frame, page, control, want: Callable[[list[str]], str | None], what:
         pick = want(options)
         if pick is None:
             raise QuoteStepFailed(f"{what}: none of these fits: {', '.join(o for o in options if o)}")
-        control.select_option(label=pick, timeout=5_000)
+        control.select_option(label=pick, timeout=_CLICK_MS)
+        frame.wait_for_timeout(800)
         return pick
-    control.click(timeout=5_000)
-    frame.wait_for_timeout(1_000)
-    for scope in (frame, page):
-        opts = scope.locator(_OPEN_OPTIONS)
-        texts = [t.strip() for t in opts.all_inner_texts() if t.strip()]
-        if texts:
-            pick = want(texts)
-            if pick is None:
-                raise QuoteStepFailed(f"{what}: none of these fits: {', '.join(texts[:40])}")
-            opts.nth(texts.index(pick)).click(timeout=5_000)
-            frame.wait_for_timeout(800)
-            return pick
+    if not _click(control, what, run):
+        raise QuoteStepFailed(f"{what}: could not click the dropdown ({_describe(control)})")
+    # The list can take a moment to arrive (it is loaded from RMS).
+    for _ in range(10):
+        frame.wait_for_timeout(1_000)
+        for scope in (frame, page):
+            opts = scope.locator(_OPEN_OPTIONS)
+            texts = [t.strip() for t in opts.all_inner_texts()]
+            if any(texts):
+                pick = want([t for t in texts if t])
+                if pick is None:
+                    raise QuoteStepFailed(f"{what}: none of these fits: {', '.join(t for t in texts[:40] if t)}")
+                option = opts.nth(texts.index(pick))
+                try:
+                    option.click(timeout=_CLICK_MS)
+                except Exception:  # noqa: BLE001
+                    option.click(timeout=5_000, force=True)
+                frame.wait_for_timeout(800)
+                return pick
     raise QuoteStepFailed(f"{what}: opened the dropdown but no list of options appeared")
 
 
@@ -348,36 +478,49 @@ def quick_quote(page, run: QuoteRun, *, check_in: date, check_out: date, adults:
 
     qq_page, frame = _open_quick_quote(page, run)
     qq_page.set_viewport_size(_VIEWPORT)
-    qq_page.wait_for_timeout(2_000)
+    _settle(frame)
     run.details["quick_quote_fields"] = _fields(frame)
     run.did("open Quick Quote", "clicked ⊕; Quick Quote is open")
     _shoot(qq_page, run, "Quick Quote opened", tag)
 
-    shown = _set_date(frame, "Arrival", check_in)
-    run.did("Arrival", shown)
-    shown = _set_date(frame, "Departure", check_out)
-    run.did("Departure", shown)
-    _set_number(frame, "Adults", adults)
-    run.did("Adults", str(adults))
-    _set_number(frame, "Children", children)
-    run.did("Children", str(children))
+    def step(name: str, act: Callable[[], str]) -> None:
+        """One step; a Playwright surprise is reported under the step's name."""
+        try:
+            detail = act()
+        except QuoteStepFailed:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise QuoteStepFailed(f"{name}: {str(exc).splitlines()[0][:200]}") from exc
+        run.did(name, detail or "")
 
-    found = _mark(frame, "Bkg Source")
-    if not found:
-        raise QuoteStepFailed("could not find the Bkg Source box")
-    picked = _choose(frame, qq_page, frame.locator(found["selector"]), _booking_source,
-                     f"Bkg Source: {BOOKING_SOURCE}")
-    run.did("Bkg Source", picked)
+    step("Arrival", lambda: _set_date(frame, "Arrival", check_in, run))
+    step("Departure", lambda: _set_date(frame, "Departure", check_out, run))
+    step("Adults", lambda: _set_number(frame, "Adults", adults, run))
+    step("Children", lambda: _set_number(frame, "Children", children, run))
 
-    control = _room_type_control(frame)
-    if control is None:
-        raise QuoteStepFailed("could not find the Room Type dropdown")
-    picked = _choose(frame, qq_page, control, lambda opts: room_choice(room, opts), f"Room Type for {room!r}")
-    run.did("Room Type", picked)
+    def source() -> str:
+        found = _mark(frame, "Bkg Source")
+        if not found:
+            raise QuoteStepFailed("could not find the Bkg Source box")
+        run.details.setdefault("boxes", {})["Bkg Source"] = found
+        return _choose(frame, qq_page, frame.locator(found["selector"]), _booking_source,
+                       f"Bkg Source: {BOOKING_SOURCE}", run)
+
+    step("Bkg Source", source)
+
+    def room_type() -> str:
+        control = _room_type_control(frame)
+        if control is None:
+            raise QuoteStepFailed("could not find the Room Type dropdown")
+        return _choose(frame, qq_page, control, lambda opts: room_choice(room, opts),
+                       f"Room Type for {room!r}", run)
+
+    step("Room Type", room_type)
     _shoot(qq_page, run, "Details filled in", tag)
 
     button = frame.locator("button:has-text('Get Quote'), input[value='Get Quote'], a:has-text('Get Quote')").first
-    button.click(timeout=10_000)
+    if not _click(button, "Get Quote", run):
+        raise QuoteStepFailed(f"could not click Get Quote ({_describe(button)})")
     try:
         qq_page.wait_for_load_state("networkidle", timeout=15_000)
     except Exception:  # noqa: BLE001 -- Angular keeps polling; the pause below is the wait
