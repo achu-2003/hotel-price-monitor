@@ -4,10 +4,10 @@ See ``app/services/booking_enquiry.py`` for how a lead becomes one of these.
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 
 from sqlalchemy import (
-    Date, ForeignKey, Index, Integer, String, Text, UniqueConstraint,
+    Date, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -60,3 +60,14 @@ class BookingEnquiry(Base, TimestampMixin):
     #: in a way somebody wants to check.
     raw_answers: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="new", nullable=False)
+
+    # -- RMS Quick Quote (15 Dec 2026), see app/services/rms_reservation.py --
+    #: ``running``, ``done`` or ``failed``; empty until someone presses
+    #: "Get RMS quote".
+    rms_state: Mapped[str | None] = mapped_column(String(20))
+    rms_message: Mapped[str | None] = mapped_column(Text)
+    #: The pictures of the last run, in order: ``[{"label", "path"}]``.
+    rms_shots: Mapped[list] = mapped_column(JSONB, default=list, nullable=False, server_default="[]")
+    #: Every field each RMS screen showed, for fixing a step that missed.
+    rms_details_path: Mapped[str | None] = mapped_column(String(500))
+    rms_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

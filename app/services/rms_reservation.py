@@ -1,0 +1,410 @@
+"""A WhatsApp room enquiry, walked into RMS's Quick Quote.
+
+The steps are the ones the owner showed on 15 Dec 2026, on the screens of
+AGS Holiday Resorts Pvt Limited's RMS Cloud:
+
+1. On the dashboard after login, the ⊕ icon -- the first in the top toolbar --
+   opens **Quick Quote**.
+2. Under *Reservation Details*: **Arrival** and **Departure** are the stay
+   (their times are left as RMS sets them), **Adults** and **Children** the
+   guests, **Bkg Source** is always "Direct - Phone"; Nights, Infant,
+   Company, Travel Agent, Discount and Allotment are left alone.
+3. The **Room Type** dropdown above the grid is the room the guest chose,
+   and *Room Rate Type* is left empty.
+4. **Get Quote**.
+
+Nothing here saves anything in RMS: a quote is a price on the screen. The
+steps that create the reservation come after it, once the owner has shown
+those screens.
+
+READ BY LABEL, NOT BY POSITION
+==============================
+This was written before anyone here had seen Quick Quote's markup, only a
+picture of it. So every field is found the way a person finds it: the cell
+that says "Arrival", and the box on the same row. A step that cannot find
+what it wants stops there, says which step, takes a picture, and keeps a
+list of every field the page did show -- which is what the next version of
+this file is written from.
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+from app.config import get_settings
+from app.core.logging import get_logger
+
+log = get_logger("services.rms_reservation")
+
+BOOKING_SOURCE = "Direct - Phone"
+
+_VIEWPORT = {"width": 1800, "height": 1000}
+#: RMS draws its toolbar a while after the login lands, and much later while
+#: it says "Initializing System" (see ``rate_app_rms``).
+_STARTUP_SECONDS = 180
+_STEP_SECONDS = 20
+_STARTING_UP = "Initializing System"
+
+#: What the ⊕ link is likely to be called. Tried in order before falling
+#: back to "the left-most icon of the top toolbar", which is how the owner
+#: described it.
+_NEW_RESERVATION_LINKS = (
+    "a[href*='QuickQuote' i]:visible",
+    "a[href*='NewReservation' i]:visible",
+    "a[title*='Quick Quote' i]:visible",
+    "a[data-original-title*='Quick Quote' i]:visible",
+    "a[title*='New Reservation' i]:visible",
+    "a[data-original-title*='New Reservation' i]:visible",
+)
+
+#: Every visible control of a frame, for the record kept when a step fails.
+_FIELDS_JS = """() => [...document.querySelectorAll('input,select,button,textarea,a,[role=combobox],[role=listbox],[ng-model],[ng-click]')]
+ .filter(e => e.offsetParent !== null)
+ .slice(0, 400)
+ .map(e => ({tag: e.tagName, type: e.type || '', id: e.id || '', name: e.name || '',
+   ng: e.getAttribute('ng-model') || e.getAttribute('ng-click') || '',
+   cls: (e.className || '').toString().slice(0, 80), value: (e.value || '').toString().slice(0, 60),
+   text: (e.innerText || '').trim().slice(0, 60), title: e.title || e.getAttribute('data-original-title') || '',
+   placeholder: e.placeholder || '', href: e.getAttribute('href') || ''}))"""
+
+#: Marks the control on the same row as a label, so Playwright can act on it.
+#: Walks up from the element whose own text IS the label until an ancestor
+#: holds a control that is not inside the label itself.
+_MARK_BY_LABEL_JS = """([label, mark]) => {
+  const want = label.trim().toLowerCase();
+  const leaves = [...document.querySelectorAll('td,th,label,span,div,a')]
+    .filter(e => e.offsetParent !== null && (e.innerText || '').trim().toLowerCase() === want);
+  for (const leaf of leaves) {
+    let node = leaf;
+    for (let i = 0; i < 5 && node; i++, node = node.parentElement) {
+      const controls = [...node.querySelectorAll('input:not([type=hidden]),select,textarea,[role=combobox],.k-dropdown,.k-widget,.ui-select-container,.dropdown-toggle')]
+        .filter(c => c.offsetParent !== null && !leaf.contains(c));
+      if (controls.length) {
+        document.querySelectorAll('[data-hpm="' + mark + '"]').forEach(x => x.removeAttribute('data-hpm'));
+        controls[0].setAttribute('data-hpm', mark);
+        return {tag: controls[0].tagName, cls: (controls[0].className || '').toString().slice(0, 80),
+                value: (controls[0].value || controls[0].innerText || '').toString().slice(0, 60)};
+      }
+    }
+  }
+  return null;
+}"""
+
+#: Options of whatever dropdown list is open now, wherever it is drawn.
+_OPEN_OPTIONS = (
+    "[role=option]:visible, .k-list .k-item:visible, .k-list-item:visible, "
+    ".ui-select-choices-row:visible, .dropdown-menu li:visible, ul.select2-results li:visible, "
+    ".select2-result:visible, .chosen-results li:visible, md-option:visible, .mat-option:visible"
+)
+
+
+class QuoteStepFailed(Exception):
+    """A step did not go as expected; the message says which, in plain words."""
+
+
+@dataclass
+class QuoteRun:
+    """What happened, step by step, with a picture of each."""
+
+    steps: list[dict[str, Any]] = field(default_factory=list)
+    shots: list[dict[str, str]] = field(default_factory=list)
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def did(self, step: str, detail: str = "") -> None:
+        self.steps.append({"step": step, "ok": True, "detail": detail})
+        log.info("rms_quote_step", step=step, detail=detail[:200])
+
+
+def _artifact(name: str) -> Path:
+    directory = Path(get_settings().artifact_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / name
+
+
+def _shoot(page, run: QuoteRun, label: str, tag: str) -> None:
+    try:
+        path = _artifact(f"rms-quote-{tag}-{len(run.shots) + 1}-{uuid.uuid4().hex[:6]}.png")
+        page.screenshot(path=str(path), full_page=False)
+        run.shots.append({"label": label, "path": str(path)})
+    except Exception as exc:  # noqa: BLE001 -- a missing picture never fails the run
+        log.warning("rms_quote_screenshot_failed", error=str(exc)[:200])
+
+
+def _fields(frame) -> list[dict[str, Any]]:
+    try:
+        return frame.evaluate(_FIELDS_JS)
+    except Exception as exc:  # noqa: BLE001
+        return [{"error": str(exc)[:200]}]
+
+
+def _text(scope) -> str:
+    try:
+        return scope.inner_text("body", timeout=3_000) if hasattr(scope, "inner_text") else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _toolbar_links(page) -> list[dict[str, Any]]:
+    try:
+        return page.eval_on_selector_all(
+            "a[href^='#']",
+            """els => els.filter(e => e.offsetParent !== null).map(e => {
+                 const r = e.getBoundingClientRect();
+                 return {href: e.getAttribute('href'), title: e.title || e.getAttribute('data-original-title') || '',
+                         text: (e.innerText || '').trim().slice(0, 30), x: Math.round(r.x), y: Math.round(r.y)};
+               })""",
+        )
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _wait_for_toolbar(page) -> None:
+    deadline = time.monotonic() + _STARTUP_SECONDS
+    while time.monotonic() < deadline:
+        if page.locator("a.kt-menu__toggle[href^='#!/']:visible").count():
+            return
+        page.wait_for_timeout(2_000)
+    if _STARTING_UP in _text(page):
+        raise QuoteStepFailed(f"RMS was still \"{_STARTING_UP} ...\" after {_STARTUP_SECONDS} seconds; "
+                              "try again in a few minutes")
+    raise QuoteStepFailed("the RMS dashboard's top toolbar did not appear after the login")
+
+
+def _open_quick_quote(page, run: QuoteRun):
+    """Click ⊕ and hand back the frame that holds Quick Quote."""
+    links = _toolbar_links(page)
+    run.details["toolbar_links"] = links
+    target = None
+    for selector in _NEW_RESERVATION_LINKS:
+        if page.locator(selector).count():
+            target = page.locator(selector).first
+            break
+    if target is None:
+        # "the first icon in the top toolbar": a link high on the page, right
+        # of the side menu, furthest left.
+        top = sorted((l for l in links if l["y"] < 80 and l["x"] > 150), key=lambda l: l["x"])
+        if not top:
+            raise QuoteStepFailed("could not find the ⊕ icon in the top toolbar")
+        target = page.locator(f"a[href='{top[0]['href']}']:visible").first
+        run.details["plus_icon"] = top[0]
+    pages_before = list(page.context.pages)
+    target.click(timeout=10_000)
+
+    deadline = time.monotonic() + _STEP_SECONDS
+    while time.monotonic() < deadline:
+        page.wait_for_timeout(1_000)
+        # A new window, a frame, or the same page: whichever now has the button.
+        candidates = [p for p in page.context.pages if p not in pages_before] + [page]
+        for p in candidates:
+            for frame in p.frames:
+                try:
+                    if frame.locator("button:has-text('Get Quote'), input[value='Get Quote'], "
+                                     "a:has-text('Get Quote')").count():
+                        return p, frame
+                except Exception:  # noqa: BLE001 -- a frame mid-navigation
+                    continue
+    raise QuoteStepFailed("clicked ⊕ but Quick Quote (with its Get Quote button) did not open")
+
+
+def _mark(frame, label: str) -> dict | None:
+    mark = re.sub(r"\W+", "-", label.lower())
+    found = frame.evaluate(_MARK_BY_LABEL_JS, [label, mark])
+    return {"selector": f"[data-hpm='{mark}']", **found} if found else None
+
+
+def _rms_date(d: date) -> str:
+    """The date the way Quick Quote shows it: ``Tue, 15 Dec 2026``."""
+    return f"{d:%a}, {d.day} {d:%b %Y}"
+
+
+def _set_date(frame, label: str, d: date) -> str:
+    found = _mark(frame, label)
+    if not found:
+        raise QuoteStepFailed(f"could not find the {label} box")
+    box = frame.locator(found["selector"])
+    current = box.input_value(timeout=5_000) if found["tag"] in ("INPUT", "TEXTAREA") else found["value"]
+    # Keep RMS's time ("- 12:00 PM"): change only the date in front of it.
+    wanted = re.sub(r"^[A-Za-z]{3},?\s+\d{1,2}\s+[A-Za-z]{3}\s+\d{4}", _rms_date(d), current.strip()) \
+        if re.match(r"^[A-Za-z]{3},?\s+\d{1,2}\s+[A-Za-z]{3}\s+\d{4}", current.strip()) else _rms_date(d)
+    box.click(timeout=5_000)
+    box.press("Control+a")
+    box.type(wanted, delay=30)
+    box.press("Tab")
+    frame.wait_for_timeout(800)
+    now = box.input_value(timeout=5_000) if found["tag"] in ("INPUT", "TEXTAREA") else ""
+    if now and f"{d.day} {d:%b %Y}" not in now:
+        raise QuoteStepFailed(f"typed {wanted!r} into {label} but it shows {now!r}")
+    return now or wanted
+
+
+def _set_number(frame, label: str, n: int) -> None:
+    found = _mark(frame, label)
+    if not found:
+        raise QuoteStepFailed(f"could not find the {label} box")
+    box = frame.locator(found["selector"])
+    box.click(timeout=5_000)
+    box.press("Control+a")
+    box.type(str(n), delay=30)
+    box.press("Tab")
+    frame.wait_for_timeout(500)
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+
+
+def _choose(frame, page, control, want: Callable[[list[str]], str | None], what: str) -> str:
+    """Pick from a dropdown, whether it is a <select> or a drawn list.
+
+    ``want`` is shown every option text and names the one to take (or None).
+    """
+    tag = control.evaluate("e => e.tagName")
+    if tag == "SELECT":
+        options = [o.strip() for o in control.locator("option").all_inner_texts()]
+        pick = want(options)
+        if pick is None:
+            raise QuoteStepFailed(f"{what}: none of these fits: {', '.join(o for o in options if o)}")
+        control.select_option(label=pick, timeout=5_000)
+        return pick
+    control.click(timeout=5_000)
+    frame.wait_for_timeout(1_000)
+    for scope in (frame, page):
+        opts = scope.locator(_OPEN_OPTIONS)
+        texts = [t.strip() for t in opts.all_inner_texts() if t.strip()]
+        if texts:
+            pick = want(texts)
+            if pick is None:
+                raise QuoteStepFailed(f"{what}: none of these fits: {', '.join(texts[:40])}")
+            opts.nth(texts.index(pick)).click(timeout=5_000)
+            frame.wait_for_timeout(800)
+            return pick
+    raise QuoteStepFailed(f"{what}: opened the dropdown but no list of options appeared")
+
+
+def _booking_source(options: list[str]) -> str | None:
+    for o in options:
+        n = _norm(o)
+        if "direct" in n and "phone" in n:
+            return o
+    return None
+
+
+_ROOM_WORDS = ("classic", "deluxe", "luxury", "suite", "villa", "junior", "premium", "standard",
+               "cottage", "family", "pool", "2 bedroom", "3 bedroom", "2br", "3br")
+
+
+def room_choice(guest_room: str, options: list[str]) -> str | None:
+    """The RMS room type for the room the guest picked, or None if unclear.
+
+    Exact (case- and punctuation-blind) first; else the one option sharing the
+    guest room's distinguishing words ("Classic", "Luxury Suite"). Two
+    options that fit equally -- "Villa" against a 2BR and a 3BR villa -- is
+    not a guess this makes.
+    """
+    g = _norm(guest_room)
+    real = [o for o in options if _norm(o) and _norm(o) not in ("room type", "select", "all")]
+    for o in real:
+        if _norm(o) == g:
+            return o
+    words = [w for w in _ROOM_WORDS if w in g] or [w for w in g.split() if w not in ("room", "rooms")]
+    if not words:
+        return None
+    fits = [o for o in real if all(w in _norm(o) for w in words)]
+    if len(fits) == 1:
+        return fits[0]
+    if len(fits) > 1:
+        # "Suite Room" should not take "Luxury Suite": prefer the option with
+        # no room word the guest did not say.
+        plain = [o for o in fits if not any(w in _norm(o) for w in _ROOM_WORDS if w not in words)]
+        if len(plain) == 1:
+            return plain[0]
+    return None
+
+
+def _room_type_control(frame):
+    for selector in ("select:has(option:text-is('Room Type'))", "[placeholder='Room Type']",
+                     "select[ng-model*='RoomType' i]", "[ng-model*='RoomType' i]"):
+        loc = frame.locator(selector)
+        if loc.count():
+            return loc.first
+    found = _mark(frame, "Room Type")
+    return frame.locator(found["selector"]) if found else None
+
+
+def quick_quote(page, run: QuoteRun, *, check_in: date, check_out: date, adults: int,
+                children: int, room: str, tag: str) -> None:
+    """Steps 1-4 above. Raises :class:`QuoteStepFailed` naming the step."""
+    page.set_viewport_size(_VIEWPORT)
+    _wait_for_toolbar(page)
+    page.wait_for_timeout(1_500)
+    run.did("dashboard", "logged in, the top toolbar is showing")
+
+    qq_page, frame = _open_quick_quote(page, run)
+    qq_page.set_viewport_size(_VIEWPORT)
+    qq_page.wait_for_timeout(2_000)
+    run.details["quick_quote_fields"] = _fields(frame)
+    run.did("open Quick Quote", "clicked ⊕; Quick Quote is open")
+    _shoot(qq_page, run, "Quick Quote opened", tag)
+
+    shown = _set_date(frame, "Arrival", check_in)
+    run.did("Arrival", shown)
+    shown = _set_date(frame, "Departure", check_out)
+    run.did("Departure", shown)
+    _set_number(frame, "Adults", adults)
+    run.did("Adults", str(adults))
+    _set_number(frame, "Children", children)
+    run.did("Children", str(children))
+
+    found = _mark(frame, "Bkg Source")
+    if not found:
+        raise QuoteStepFailed("could not find the Bkg Source box")
+    picked = _choose(frame, qq_page, frame.locator(found["selector"]), _booking_source,
+                     f"Bkg Source: {BOOKING_SOURCE}")
+    run.did("Bkg Source", picked)
+
+    control = _room_type_control(frame)
+    if control is None:
+        raise QuoteStepFailed("could not find the Room Type dropdown")
+    picked = _choose(frame, qq_page, control, lambda opts: room_choice(room, opts), f"Room Type for {room!r}")
+    run.did("Room Type", picked)
+    _shoot(qq_page, run, "Details filled in", tag)
+
+    button = frame.locator("button:has-text('Get Quote'), input[value='Get Quote'], a:has-text('Get Quote')").first
+    button.click(timeout=10_000)
+    try:
+        qq_page.wait_for_load_state("networkidle", timeout=15_000)
+    except Exception:  # noqa: BLE001 -- Angular keeps polling; the pause below is the wait
+        pass
+    qq_page.wait_for_timeout(3_000)
+    run.details["after_quote_fields"] = _fields(frame)
+    run.did("Get Quote", "clicked")
+    _shoot(qq_page, run, "After Get Quote", tag)
+
+
+def save_details(run: QuoteRun, tag: str) -> str | None:
+    """Everything the run saw, as one JSON file next to the pictures."""
+    try:
+        path = _artifact(f"rms-quote-{tag}-details-{uuid.uuid4().hex[:6]}.json")
+        path.write_text(json.dumps({"steps": run.steps, **run.details}, ensure_ascii=False,
+                                   indent=1, default=str), encoding="utf-8")
+        return str(path)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("rms_quote_details_failed", error=str(exc)[:200])
+        return None
+
+
+def fail_snapshot(page, run: QuoteRun, tag: str) -> None:
+    """Where a failed run stopped: a picture of every open window and its fields."""
+    for i, p in enumerate(page.context.pages):
+        _shoot(p, run, "Where it stopped" + (f" (window {i + 1})" if i else ""), tag)
+        run.details[f"stopped_fields_window_{i + 1}"] = [
+            {"frame": f.url, "fields": _fields(f)} for f in p.frames[:6]
+        ]
+    run.details.setdefault("toolbar_links", _toolbar_links(page))

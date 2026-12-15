@@ -128,3 +128,124 @@ def ingest(lead_id: str) -> dict[str, Any]:
         log.info("enquiry_already_saved", lead_id=lead_id)
     _move_on(lead_id, key)
     return {"status": "saved" if inserted is not None else "duplicate", "id": inserted}
+
+
+# -- RMS Quick Quote ------------------------------------------------------
+#
+# The enquiry walked into RMS with the login the rate updates already use:
+# the same saved password, the same trusted-device cookie, and the same
+# lock, so the two never drive RMS for one owner at once. An automatic rate
+# run that comes due meanwhile is not lost: it leaves its note and runs as
+# soon as this lets go (``tasks_repricing._ask_rerun``).
+
+def _rms_finish(enquiry_id: int, state_: str, message: str, run=None, details_path=None) -> dict[str, Any]:
+    from datetime import UTC, datetime
+
+    with sync_session() as session:
+        row = session.get(BookingEnquiry, enquiry_id)
+        if row is not None:
+            row.rms_state = state_
+            row.rms_message = message[:2000]
+            if run is not None:
+                row.rms_shots = run.shots
+            if details_path:
+                row.rms_details_path = details_path
+            row.rms_updated_at = datetime.now(UTC)
+            session.commit()
+    log.info("rms_quote_finished", enquiry_id=enquiry_id, state=state_, message=message[:300])
+    return {"status": state_, "message": message}
+
+
+@shared_task(name="enquiries.rms_quote", ignore_result=True, soft_time_limit=420, time_limit=480)
+def rms_quote(enquiry_id: int) -> dict[str, Any]:
+    import json
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    from sqlalchemy import select
+
+    from app.core.crypto import decrypt, encrypt
+    from app.db.models import Hotel, RateApplication
+    from app.services import rate_app_test_state as state
+    from app.services import rms_reservation as rms
+    from app.services.rate_app_login import attempt_login
+    from app.workers import tasks_repricing as repricing
+
+    with sync_session() as session:
+        enquiry = session.get(BookingEnquiry, enquiry_id)
+        if enquiry is None:
+            return {"status": "gone"}
+        hotel = session.get(Hotel, enquiry.hotel_id)
+        owner = hotel.owner_user_id if hotel else None
+        app = session.scalar(select(RateApplication).where(RateApplication.owner_user_id == owner)) \
+            if owner is not None else None
+        if app is None:
+            return _rms_finish(enquiry_id, "failed", "No RMS login is saved for this hotel's owner "
+                                                     "(Rate app page).")
+        stay = dict(check_in=enquiry.check_in, check_out=enquiry.check_out, adults=enquiry.adults,
+                    children=enquiry.children, room=enquiry.room)
+        login = dict(login_url=app.login_url, client_number=app.client_number, username=app.username)
+        try:
+            password = decrypt(app.encrypted_password)
+        except Exception:  # noqa: BLE001
+            return _rms_finish(enquiry_id, "failed", "The saved RMS password could not be read. "
+                                                     "Save it again on the Rate app page.")
+        storage_state = None
+        if app.encrypted_session_state:
+            try:
+                storage_state = json.loads(decrypt(app.encrypted_session_state))
+            except Exception:  # noqa: BLE001
+                storage_state = None
+
+    busy = state.read(owner, repricing.KIND)
+    if (busy and busy.get("status") == "running") or not repricing._take_lock(owner):
+        return _rms_finish(enquiry_id, "failed", "RMS is busy with a rate update right now. "
+                                                 "Press the button again in a few minutes.")
+    run = rms.QuoteRun()
+    tag = f"e{enquiry_id}"
+    try:
+        def walk(page, probe):
+            try:
+                rms.quick_quote(page, run, tag=tag, **stay)
+            except rms.QuoteStepFailed as exc:
+                run.details["failed"] = str(exc)
+                rms.fail_snapshot(page, run, tag)
+            except Exception as exc:  # noqa: BLE001 -- a surprise is reported like a miss
+                run.details["failed"] = f"unexpected: {str(exc).splitlines()[0][:300]}"
+                rms.fail_snapshot(page, run, tag)
+            return probe
+
+        probe = attempt_login(**login, password=password, owner_user_id=owner,
+                              storage_state=storage_state, after_login=walk)
+        del password
+        if probe.ok and probe.storage_state is not None:
+            with sync_session() as session:
+                app = session.scalar(select(RateApplication).where(RateApplication.owner_user_id == owner))
+                if app is not None:
+                    app.encrypted_session_state = encrypt(json.dumps(probe.storage_state))
+                    app.session_state_saved_at = datetime.now(UTC)
+                    session.commit()
+        details = rms.save_details(run, tag)
+        if not probe.ok:
+            if probe.screenshot_path:
+                run.shots.append({"label": "RMS login", "path": probe.screenshot_path})
+            return _rms_finish(enquiry_id, "failed", f"Could not sign in to RMS: {probe.message}", run, details)
+        if run.details.get("failed"):
+            done = "; ".join(f"{s['step']} ({s['detail']})" if s["detail"] else s["step"] for s in run.steps)
+            return _rms_finish(enquiry_id, "failed",
+                               f"Stopped at: {run.details['failed']}. Done before that: {done or 'nothing'}.",
+                               run, details)
+        picked = {s["step"]: s["detail"] for s in run.steps}
+        return _rms_finish(
+            enquiry_id, "done",
+            f"Quote shown in RMS for {picked.get('Room Type', stay['room'])}, Bkg Source "
+            f"{picked.get('Bkg Source', rms.BOOKING_SOURCE)}. Nothing was saved in RMS.",
+            run, details,
+        )
+    finally:
+        repricing._release_lock(owner)
+        if repricing._take_rerun(owner):
+            repricing.run_repricing.apply_async(
+                args=[owner, "auto"], kwargs={"trigger": "rerun", "trigger_id": uuid4().hex},
+                queue="browser",
+            )

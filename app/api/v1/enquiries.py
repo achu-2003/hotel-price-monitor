@@ -17,9 +17,11 @@ from __future__ import annotations
 import json
 import re
 import time
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Request, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 
@@ -128,3 +130,88 @@ async def set_enquiry_status(
         )
         await session.commit()
     return {"id": enquiry.id, "status": enquiry.status}
+
+
+# -- RMS Quick Quote -------------------------------------------------------
+
+#: A run older than this that never reported back died with its worker; the
+#: button works again rather than waiting forever.
+_RMS_STALE_SECONDS = 600
+
+
+async def _owned_enquiry(session, user, enquiry_id: int) -> BookingEnquiry:
+    enquiry = await session.scalar(
+        select(BookingEnquiry).where(
+            BookingEnquiry.id == enquiry_id,
+            BookingEnquiry.hotel_id.in_(owned_hotel_ids(user)),
+        )
+    )
+    if enquiry is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Enquiry not found.")
+    return enquiry
+
+
+def _rms_out(e: BookingEnquiry) -> dict[str, Any]:
+    return {
+        "id": e.id, "state": e.rms_state, "message": e.rms_message,
+        "updated_at": e.rms_updated_at.isoformat() if e.rms_updated_at else None,
+        "shots": [{"n": i, "label": s.get("label", "")} for i, s in enumerate(e.rms_shots or [])],
+        "has_details": bool(e.rms_details_path),
+    }
+
+
+@router.post("/enquiries/{enquiry_id}/rms-quote", status_code=status.HTTP_202_ACCEPTED)
+async def start_rms_quote(
+    enquiry_id: int, request: Request, session: DbSession, user: AdminUser,
+) -> dict[str, Any]:
+    """Walk this enquiry into RMS's Quick Quote. Saves nothing in RMS."""
+    from datetime import UTC, datetime
+
+    enquiry = await _owned_enquiry(session, user, enquiry_id)
+    if (enquiry.rms_state == "running" and enquiry.rms_updated_at is not None
+            and (datetime.now(UTC) - enquiry.rms_updated_at).total_seconds() < _RMS_STALE_SECONDS):
+        return _rms_out(enquiry)
+    enquiry.rms_state = "running"
+    enquiry.rms_message = "Signing in to RMS…"
+    enquiry.rms_updated_at = datetime.now(UTC)
+    await record_audit(
+        session, user=user, action="enquiry.rms_quote", entity="booking_enquiry",
+        entity_id=enquiry.id, before=None, after={"room": enquiry.room}, request=request,
+    )
+    await session.commit()
+
+    from app.workers.tasks_enquiries import rms_quote
+
+    rms_quote.apply_async(args=[enquiry.id], queue="browser")
+    return _rms_out(enquiry)
+
+
+@router.get("/enquiries/{enquiry_id}/rms")
+async def rms_quote_status(enquiry_id: int, session: DbSession, user: AdminUser) -> dict[str, Any]:
+    return _rms_out(await _owned_enquiry(session, user, enquiry_id))
+
+
+def _artifact_file(stored: str | None) -> Path:
+    """The stored path, only if it lies inside the artifact directory."""
+    root = Path(get_settings().artifact_dir).resolve()
+    path = Path(stored or "").resolve()
+    if not stored or not path.is_relative_to(root) or not path.is_file():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "That file is no longer available.")
+    return path
+
+
+@router.get("/enquiries/{enquiry_id}/rms/shot/{n}")
+async def rms_quote_shot(enquiry_id: int, n: int, session: DbSession, user: AdminUser):
+    enquiry = await _owned_enquiry(session, user, enquiry_id)
+    shots = enquiry.rms_shots or []
+    if not 0 <= n < len(shots):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such picture.")
+    return FileResponse(_artifact_file(shots[n].get("path")), media_type="image/png")
+
+
+@router.get("/enquiries/{enquiry_id}/rms/details")
+async def rms_quote_details(enquiry_id: int, session: DbSession, user: AdminUser):
+    enquiry = await _owned_enquiry(session, user, enquiry_id)
+    path = _artifact_file(enquiry.rms_details_path)
+    return FileResponse(path, media_type="application/json",
+                        filename=f"rms-quote-enquiry-{enquiry.id}.json")

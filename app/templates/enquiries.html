@@ -7,7 +7,8 @@
   A guest who taps "Book now" on the resort's WhatsApp and answers every
   question arrives here, one row per stay. Half-finished chats never do:
   only the flow's last step sends them. The status is for staff to track
-  the call back; nothing here touches RMS yet.
+  the call back. "Get RMS quote" walks the enquiry into RMS's Quick
+  Quote with the rate updates' login and saves nothing there (15 Dec 2026).
 #}
 
 {% block content %}
@@ -23,7 +24,7 @@
     <thead>
       <tr>
         <th>Received</th><th>Guest</th><th>Mobile</th><th>Room</th>
-        <th>Stay</th><th>Guests</th><th>Email</th><th>Address</th><th>Status</th>
+        <th>Stay</th><th>Guests</th><th>Email</th><th>Address</th><th>Status</th><th>RMS</th>
       </tr>
     </thead>
     <tbody>
@@ -59,9 +60,26 @@
             {{ e.status|capitalize }}
           {% endif %}
         </td>
+        <td class="rms-quote" data-enquiry-id="{{ e.id }}" data-state="{{ e.rms_state or '' }}">
+          {% if is_admin %}
+          <button type="button" class="rms-quote-start" data-enquiry-id="{{ e.id }}"
+                  {{ 'disabled' if e.rms_state == 'running' }}>Get RMS quote</button>
+          {% endif %}
+          <div class="rms-quote-message muted">
+            {% if e.rms_state %}{{ e.rms_state|capitalize }}{% if e.rms_updated_at %} · {{ e.rms_updated_at|localtime('%d %b %H:%M') }}{% endif %}: {{ e.rms_message }}{% endif %}
+          </div>
+          <div class="rms-quote-links">
+            {% for s in e.rms_shots or [] %}
+            <a href="/api/v1/enquiries/{{ e.id }}/rms/shot/{{ loop.index0 }}" target="_blank" rel="noopener">{{ loop.index }}. {{ s.label }}</a><br>
+            {% endfor %}
+            {% if e.rms_details_path %}
+            <a href="/api/v1/enquiries/{{ e.id }}/rms/details" download>Page details (for fixing a step)</a>
+            {% endif %}
+          </div>
+        </td>
       </tr>
       {% else %}
-      <tr><td colspan="9" class="muted">No enquiries yet.</td></tr>
+      <tr><td colspan="10" class="muted">No enquiries yet.</td></tr>
       {% endfor %}
     </tbody>
   </table>

@@ -860,6 +860,45 @@
     });
   });
 
+  // -- an enquiry walked into RMS's Quick Quote ----------------------------
+  // The run takes a minute or more (RMS's login and its slow screens), so the
+  // button starts it and the cell is asked again every few seconds until it
+  // has finished; then the page reloads to show the pictures.
+  function watchRmsQuote(cell) {
+    const id = cell.dataset.enquiryId;
+    const message = cell.querySelector(".rms-quote-message");
+    const button = cell.querySelector("button.rms-quote-start");
+    const timer = window.setInterval(async function () {
+      const result = await api("/api/v1/enquiries/" + id + "/rms", "GET");
+      if (!result.ok || !result.body) return;
+      if (result.body.state === "running") {
+        if (message) message.textContent = "Running: " + (result.body.message || "");
+        return;
+      }
+      window.clearInterval(timer);
+      if (button) button.disabled = false;
+      window.location.reload();
+    }, 5000);
+  }
+  document.querySelectorAll("td.rms-quote").forEach(function (cell) {
+    if (cell.dataset.state === "running") watchRmsQuote(cell);
+  });
+  document.querySelectorAll("button.rms-quote-start").forEach(function (button) {
+    button.addEventListener("click", async function () {
+      button.disabled = true;
+      const cell = button.closest("td.rms-quote");
+      const message = cell.querySelector(".rms-quote-message");
+      if (message) message.textContent = "Starting… this takes a minute or two.";
+      const result = await api("/api/v1/enquiries/" + button.dataset.enquiryId + "/rms-quote", "POST");
+      if (!result.ok) {
+        button.disabled = false;
+        window.alert(problemText(result));
+        return;
+      }
+      watchRmsQuote(cell);
+    });
+  });
+
   bindAction("button.resend-notification", function (button) {
     return {
       path: "/api/v1/notifications/" + button.dataset.notificationId + "/resend",

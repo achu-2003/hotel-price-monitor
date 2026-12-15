@@ -84,6 +84,7 @@ celery_app.conf.update(
         "price_feed.push": {"queue": "notify"},
         # Two calls to Sales Daddy and one insert; no browser.
         "enquiries.ingest": {"queue": "http"},
+        "enquiries.rms_quote": {"queue": "browser"},
         "monitor.dispatch_due_checks": {"queue": "http"},
         "maintenance.*": {"queue": "http"},
     },
