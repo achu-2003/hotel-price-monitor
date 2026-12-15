@@ -156,6 +156,23 @@ def _rms_finish(enquiry_id: int, state_: str, message: str, run=None, details_pa
     return {"status": state_, "message": message}
 
 
+def _rooms_wanted(answers: dict | None) -> int:
+    """How many rooms the guest asked for: an answer named like "rooms", else 1.
+
+    The WhatsApp flow does not ask yet (15 Dec 2026), so this is 1 for now.
+    """
+    for key, value in (answers or {}).items():
+        k = str(key).lower()
+        if "room" in k and any(w in k for w in ("count", "number", "how many", "rooms", "no of")):
+            try:
+                n = int(str(value).strip().split()[0])
+            except (ValueError, IndexError):
+                continue
+            if 1 <= n <= 20:
+                return n
+    return 1
+
+
 @shared_task(name="enquiries.rms_quote", ignore_result=True, soft_time_limit=660, time_limit=720)
 def rms_quote(enquiry_id: int) -> dict[str, Any]:
     import json
@@ -183,7 +200,8 @@ def rms_quote(enquiry_id: int) -> dict[str, Any]:
             return _rms_finish(enquiry_id, "failed", "No RMS login is saved for this hotel's owner "
                                                      "(Rate app page).")
         stay = dict(check_in=enquiry.check_in, check_out=enquiry.check_out, adults=enquiry.adults,
-                    children=enquiry.children, room=enquiry.room)
+                    children=enquiry.children, room=enquiry.room,
+                    rooms=_rooms_wanted(enquiry.raw_answers))
         login = dict(login_url=app.login_url, client_number=app.client_number, username=app.username)
         try:
             password = decrypt(app.encrypted_password)
@@ -242,7 +260,8 @@ def rms_quote(enquiry_id: int) -> dict[str, Any]:
         picked = {s["step"]: s["detail"] for s in run.steps}
         return _rms_finish(
             enquiry_id, "done",
-            f"Quote shown in RMS for {picked.get('Room Type', stay['room'])}, Bkg Source "
+            f"Reached the page after Proceed: {picked.get('Room Type', stay['room'])}, "
+            f"{picked.get('Rate row', 'rate')}, {picked.get('Rooms to book', '')}, Bkg Source "
             f"{picked.get('Bkg Source', rms.BOOKING_SOURCE)}. Nothing was saved in RMS.",
             run, details,
         )

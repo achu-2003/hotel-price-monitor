@@ -37,3 +37,14 @@ def test_booking_source_is_direct_phone():
 def test_dates_read_like_quick_quote_shows_them():
     assert _rms_date(date(2026, 12, 15)) == "Tue, 15 Dec 2026"
     assert _rms_date(date(2026, 12, 27)) == "Sun, 27 Dec 2026"
+
+
+def test_rooms_wanted_is_one_until_the_guest_is_asked():
+    from app.workers.tasks_enquiries import _rooms_wanted
+
+    assert _rooms_wanted({}) == 1
+    assert _rooms_wanted(None) == 1
+    assert _rooms_wanted({"room": "Classic Room"}) == 1
+    assert _rooms_wanted({"number_of_rooms": "3"}) == 3
+    assert _rooms_wanted({"How many rooms?": "2 rooms"}) == 2
+    assert _rooms_wanted({"rooms": "lots"}) == 1

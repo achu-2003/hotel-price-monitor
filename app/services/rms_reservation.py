@@ -271,15 +271,36 @@ _BLOCKER_JS = """e => {
 }"""
 
 #: Puts a value into a box the way a person's typing would end up: the
-#: value, then the events Angular and Kendo listen for.
+#: value, then the events Angular and Kendo listen for. RMS replaces
+#: ``window.Event`` (15 Dec: "Event is not a constructor"), so events are
+#: made the old way, and Angular's ng-model is told the value directly.
 _PUT_VALUE_JS = """([e, v]) => {
   e.removeAttribute('readonly');
   const proto = e.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
   Object.getOwnPropertyDescriptor(proto, 'value').set.call(e, v);
-  for (const t of ['input', 'keyup', 'change', 'blur']) e.dispatchEvent(new Event(t, {bubbles: true}));
+  const fire = t => { try { const ev = document.createEvent('HTMLEvents'); ev.initEvent(t, true, true);
+                            e.dispatchEvent(ev); } catch (x) {} };
+  ['input', 'keyup', 'change'].forEach(fire);
+  try {
+    const ng = window.angular && window.angular.element(e);
+    const model = ng && ng.controller('ngModel');
+    if (model) {
+      const scope = ng.scope && ng.scope();
+      const root = scope ? scope.$root
+        : window.angular.element(document.body).injector().get('$rootScope');
+      const set = () => model.$setViewValue(v);
+      if (root && !root.$$phase) root.$apply(set); else set();
+    }
+  } catch (x) {}
   try { if (window.jQuery) window.jQuery(e).trigger('change'); } catch (x) {}
+  fire('blur');
   return e.value;
 }"""
+
+#: Puts the cursor in a box without a mouse click (RMS's grid body lies over
+#: its boxes, so a click lands on the grid).
+_FOCUS_JS = """e => { e.scrollIntoView({block: 'center'}); e.focus(); if (e.select) e.select();
+  return document.activeElement === e; }"""
 
 
 def _describe(box) -> str:
@@ -310,23 +331,49 @@ def _click(box, label: str, run: QuoteRun) -> bool:
 
 
 def _put_text(frame, box, found: dict, label: str, text: str, run: QuoteRun) -> str:
-    """Type ``text`` into the box; when typing cannot reach it, set it directly."""
-    typed = False
-    if _click(box, label, run):
+    """Type ``text`` into the box; when typing cannot reach it, set it directly.
+
+    1. click the box (15 s) and type; 2. if the click is blocked, put the
+    cursor in the box from the page and type on the keyboard; 3. set the
+    value and tell Angular. The first that leaves the value in the box wins.
+    """
+    want = text.split(" - ")[0].strip()
+    is_box = found["tag"] in ("INPUT", "TEXTAREA")
+    clicked = False
+    try:
+        box.scroll_into_view_if_needed(timeout=_CLICK_MS)
+        box.click(timeout=_CLICK_MS)
+        clicked = True
+    except Exception as exc:  # noqa: BLE001
+        run.details.setdefault("click_problems", {})[label] = {
+            "error": str(exc).splitlines()[0][:200], "box": _describe(box)}
+    keyboard = frame.page.keyboard
+    if not clicked and is_box:
         try:
-            box.press("Control+a", timeout=5_000)
-            box.type(text, delay=30, timeout=10_000)
-            box.press("Tab", timeout=5_000)
-            typed = True
+            clicked = bool(box.evaluate(_FOCUS_JS))
+            if clicked:
+                run.did(f"{label} (cursor put in the box)", "a click could not reach it")
+        except Exception as exc:  # noqa: BLE001
+            run.details.setdefault("type_problems", {})[f"{label} focus"] = str(exc).splitlines()[0][:200]
+    if not clicked and not is_box:
+        try:
+            box.click(timeout=5_000, force=True)
+            clicked = True
+        except Exception:  # noqa: BLE001
+            pass
+    if clicked:
+        try:
+            keyboard.press("Control+a")
+            keyboard.type(text, delay=30)
+            keyboard.press("Tab")
         except Exception as exc:  # noqa: BLE001
             run.details.setdefault("type_problems", {})[label] = str(exc).splitlines()[0][:200]
-    frame.wait_for_timeout(800)
-    now = _value(box, found)
-    if typed and text.split(" - ")[0].strip() in now:
-        return now
-    if found["tag"] not in ("INPUT", "TEXTAREA"):
-        if typed:
+        frame.wait_for_timeout(800)
+        now = _value(box, found)
+        if want in now or (not is_box and now):
             return now
+        run.details.setdefault("type_problems", {})[f"{label} after typing"] = now[:80]
+    if not is_box:
         raise QuoteStepFailed(f"could not type into the {label} box ({found.get('html', '')[:150]}; "
                               f"{_describe(box)})")
     try:
@@ -469,7 +516,7 @@ def _room_type_control(frame):
 
 
 def quick_quote(page, run: QuoteRun, *, check_in: date, check_out: date, adults: int,
-                children: int, room: str, tag: str) -> None:
+                children: int, room: str, tag: str, rooms: int = 1) -> None:
     """Steps 1-4 above. Raises :class:`QuoteStepFailed` naming the step."""
     page.set_viewport_size(_VIEWPORT)
     _wait_for_toolbar(page)
@@ -529,6 +576,139 @@ def quick_quote(page, run: QuoteRun, *, check_in: date, check_out: date, adults:
     run.details["after_quote_fields"] = _fields(frame)
     run.did("Get Quote", "clicked")
     _shoot(qq_page, run, "After Get Quote", tag)
+
+    step("Rate row", lambda: _pick_last_rate(frame, run))
+    step("Rooms to book", lambda: _rooms_to_book(frame, rooms, run))
+    _shoot(qq_page, run, "Rooms added", tag)
+    _proceed(qq_page, frame, run, tag)
+
+
+#: The rate grid's rows, found by its "Currency" column: every cell below
+#: that header and in line with it is one rate row; the last is the one to
+#: take (the owner, 15 Dec: "click the last row" -- RACK TARIFF on AGS).
+_LAST_RATE_JS = """() => {
+  const vis = e => e.offsetParent !== null;
+  const leaves = [...document.querySelectorAll('div,span,td,th')]
+    .filter(e => vis(e) && !e.querySelector('div,span,td,th') && (e.innerText || '').trim());
+  const head = leaves.find(e => e.innerText.trim() === 'Currency');
+  if (!head) return null;
+  const h = head.getBoundingClientRect();
+  const cells = leaves.filter(e => { const r = e.getBoundingClientRect();
+    return r.top > h.bottom - 2 && Math.abs(r.left - h.left) < 25 && r.height > 0; });
+  if (!cells.length) return {rows: 0};
+  cells.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+  const last = cells[cells.length - 1], lr = last.getBoundingClientRect();
+  const row = leaves.filter(e => { const r = e.getBoundingClientRect();
+    return Math.abs((r.top + r.bottom) / 2 - (lr.top + lr.bottom) / 2) < 6; })
+    .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+  document.querySelectorAll('[data-hpm="rate-row"]').forEach(x => x.removeAttribute('data-hpm'));
+  row[0].setAttribute('data-hpm', 'rate-row');
+  return {rows: cells.length, name: row[0].innerText.trim(), cells: row.map(e => e.innerText.trim()).slice(0, 14)};
+}"""
+
+#: The "+" beside a box: the next clickable thing after it, else whatever
+#: is drawn just to its right.
+_PLUS_AFTER_JS = """sel => {
+  const box = document.querySelector(sel); if (!box) return null;
+  const vis = e => e.offsetParent !== null;
+  const after = e => !!(box.compareDocumentPosition(e) & Node.DOCUMENT_POSITION_FOLLOWING);
+  let node = box.parentElement;
+  for (let i = 0; i < 4 && node; i++, node = node.parentElement) {
+    const c = [...node.querySelectorAll('a,button,i,span,div')].filter(e => vis(e) && after(e) && !box.contains(e))
+      .find(e => (e.innerText || '').trim() === '+' || /(^|[ -])(plus|add)([ -]|$)/i.test((e.className || '').toString()));
+    if (c) { c.setAttribute('data-hpm', 'rooms-plus'); return {how: 'next', html: c.outerHTML.slice(0, 160)}; }
+  }
+  const r = box.getBoundingClientRect();
+  const c = document.elementFromPoint(r.right + 16, r.top + r.height / 2);
+  if (c && c !== box) { c.setAttribute('data-hpm', 'rooms-plus'); return {how: 'right', html: c.outerHTML.slice(0, 160)}; }
+  return null;
+}"""
+
+
+def _click_quick(loc) -> None:
+    """A normal click, else one at the element's place (RMS's grid lies over its cells)."""
+    try:
+        loc.scroll_into_view_if_needed(timeout=5_000)
+        loc.click(timeout=5_000)
+    except Exception:  # noqa: BLE001
+        loc.click(timeout=5_000, force=True)
+
+
+def _pick_last_rate(frame, run: QuoteRun) -> str:
+    found = None
+    deadline = time.monotonic() + _STEP_SECONDS
+    while time.monotonic() < deadline:
+        found = frame.evaluate(_LAST_RATE_JS)
+        if found and found.get("rows"):
+            break
+        frame.wait_for_timeout(1_000)
+    run.details["rate_row"] = found
+    if not found or not found.get("rows"):
+        raise QuoteStepFailed("Get Quote showed no rate rows (no 'Currency' column with rows under it)")
+    _click_quick(frame.locator("[data-hpm='rate-row']"))
+    frame.wait_for_timeout(1_500)
+    return f"{found['name']} (last of {found['rows']} rows)"
+
+
+def _rooms_to_book(frame, rooms: int, run: QuoteRun) -> str:
+    label = "No of Room Nos to Book"
+    found = None
+    deadline = time.monotonic() + _STEP_SECONDS
+    while time.monotonic() < deadline and not found:
+        found = _mark(frame, label)
+        if not found:
+            frame.wait_for_timeout(1_000)
+    if not found:
+        raise QuoteStepFailed(f"clicked the rate row but '{label}' did not appear")
+    run.details.setdefault("boxes", {})[label] = found
+    _put_text(frame, frame.locator(found["selector"]), found, label, str(rooms), run)
+    plus = frame.evaluate(_PLUS_AFTER_JS, found["selector"])
+    run.details["rooms_plus"] = plus
+    if not plus:
+        raise QuoteStepFailed(f"could not find the + beside '{label}'")
+    _click_quick(frame.locator("[data-hpm='rooms-plus']"))
+    frame.wait_for_timeout(1_500)
+    return f"{rooms} room{'s' if rooms != 1 else ''}, + clicked"
+
+
+_PROCEED = "button:has-text('Proceed'):visible, a:has-text('Proceed'):visible, input[value='Proceed' i]:visible"
+
+
+def _proceed(qq_page, frame, run: QuoteRun, tag: str) -> None:
+    """Click Proceed and picture the page it opens. Nothing is saved by this."""
+    pages_before = list(qq_page.context.pages)
+    target = None
+    deadline = time.monotonic() + _STEP_SECONDS
+    while time.monotonic() < deadline and target is None:
+        for f in [frame] + [f for f in qq_page.frames if f is not frame]:
+            try:
+                loc = f.locator(_PROCEED)
+                if loc.count():
+                    target = loc.first
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+        if target is None:
+            qq_page.wait_for_timeout(1_000)
+    if target is None:
+        raise QuoteStepFailed("added the rooms but no Proceed button appeared")
+    try:
+        _click_quick(target)
+    except Exception as exc:  # noqa: BLE001
+        raise QuoteStepFailed(f"Proceed: {str(exc).splitlines()[0][:200]}") from exc
+    qq_page.wait_for_timeout(2_000)
+    new = [p for p in qq_page.context.pages if p not in pages_before]
+    shown = new[-1] if new else qq_page
+    try:
+        shown.wait_for_load_state("domcontentloaded", timeout=15_000)
+    except Exception:  # noqa: BLE001
+        pass
+    if new:
+        shown.set_viewport_size(_VIEWPORT)
+    _settle(shown.main_frame)
+    run.details["after_proceed_fields"] = [{"frame": f.url, "fields": _fields(f)} for f in shown.frames[:6]]
+    run.did("Proceed", "clicked; the next page is open" + (" in a new window" if new else ""))
+    _shoot(shown, run, "After Proceed", tag)
 
 
 def save_details(run: QuoteRun, tag: str) -> str | None:
