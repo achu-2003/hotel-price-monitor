@@ -1010,32 +1010,53 @@ def quick_quote(page, run: QuoteRun, *, check_in: date, check_out: date, adults:
 #: that header and in line with it is one rate row; the last is the one to
 #: take (the owner, 15 Dec: "click the last row" -- RACK TARIFF on AGS).
 _LAST_RATE_JS = """() => {
-  const vis = e => e.offsetParent !== null;
-  const root = document.querySelector('[data-hpm-root]') || document;
-  let leaves = [...root.querySelectorAll('div,span,td,th')]
-    .filter(e => vis(e) && !e.querySelector('div,span,td,th') && (e.innerText || '').trim());
-  if (!leaves.some(e => e.innerText.trim() === 'Currency'))
-    leaves = [...document.querySelectorAll('div,span,td,th')]
-      .filter(e => vis(e) && !e.querySelector('div,span,td,th') && (e.innerText || '').trim());
-  const head = leaves.find(e => e.innerText.trim() === 'Currency');
-  if (!head) return null;
-  const h = head.getBoundingClientRect();
-  const cells = leaves.filter(e => { const r = e.getBoundingClientRect();
-    return r.top > h.bottom - 2 && Math.abs(r.left - h.left) < 25 && r.height > 0; });
-  if (!cells.length) return {rows: 0};
-  cells.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
-  const last = cells[cells.length - 1], lr = last.getBoundingClientRect();
-  // The grid is the smallest box holding both the header and the last row;
-  // a Reservation Details label on the same line is outside it.
+  // A cell is any visible element whose OWN text (not its children's) is
+  // set: RMS's header cells also hold sort and resize bits (16 Dec 2026),
+  // so the innermost-element test never found "Currency".
+  const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0
+    && getComputedStyle(e).visibility !== 'hidden'; };
+  const own = e => [...e.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join('').trim();
+  const cellsIn = root => [...root.querySelectorAll('*')].filter(e => own(e) && vis(e));
+  const modal = document.querySelector('[data-hpm-root]');
+  let all = modal ? cellsIn(modal) : [];
+  if (!all.some(e => own(e) === 'Currency')) all = cellsIn(document);
+  const heads = all.filter(e => own(e) === 'Currency');
+  if (!heads.length) return {rows: 0, why: 'no Currency heading',
+    seen: all.map(own).filter(t => t.length < 30).slice(0, 80)};
+  const head = heads[heads.length - 1], h = head.getBoundingClientRect();
   const mid = r => (r.top + r.bottom) / 2;
+  const col = all.filter(e => { const r = e.getBoundingClientRect();
+    return r.top >= h.bottom - 2 && Math.abs(r.left - h.left) < 25 && e !== head; })
+    .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+  // one entry per line (a cell and its inner span share a line)
+  const lines = [];
+  col.forEach(e => { const m = mid(e.getBoundingClientRect());
+    if (!lines.some(x => Math.abs(x - m) < 6)) lines.push(m); });
+  // Only the rows that run on straight under the heading: stop at the first
+  // gap wider than two rows (a form or the screen behind lies further down).
+  const step = Math.max(h.height, 14);
+  const run = [];
+  let prev = mid(h);
+  for (const m of lines) { if (m - prev > step * 2.2) break; run.push(m); prev = m; }
+  lines.length = 0; lines.push(...run);
+  if (!lines.length) return {rows: 0, why: 'no rows under Currency'};
+  const lastMid = lines[lines.length - 1];
+  // The table is the smallest box holding the heading and the last row's
+  // currency cell: labels of the screen behind on the same line are outside.
+  const last = col.find(e => Math.abs(mid(e.getBoundingClientRect()) - lastMid) < 6);
   let grid = head.parentElement;
   while (grid && !grid.contains(last)) grid = grid.parentElement;
-  const row = leaves.filter(e => { const r = e.getBoundingClientRect();
-    return grid.contains(e) && Math.abs(mid(r) - mid(lr)) < 6; })
+  const inGrid = all.filter(e => grid && grid.contains(e));
+  const row = inGrid.filter(e => { const r = e.getBoundingClientRect();
+      return Math.abs(mid(r) - lastMid) < 6 && r.right <= h.left + 2; })
     .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+  const whole = inGrid.filter(e => Math.abs(mid(e.getBoundingClientRect()) - lastMid) < 6)
+    .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+  if (!whole.length) return {rows: 0, why: 'last row not inside the table'};
+  const target = row[0] || whole[0];
   document.querySelectorAll('[data-hpm="rate-row"]').forEach(x => x.removeAttribute('data-hpm'));
-  row[0].setAttribute('data-hpm', 'rate-row');
-  return {rows: cells.length, name: row[0].innerText.trim(), cells: row.map(e => e.innerText.trim()).slice(0, 14)};
+  target.setAttribute('data-hpm', 'rate-row');
+  return {rows: lines.length, name: own(target), cells: whole.map(own).slice(0, 14)};
 }"""
 
 #: The "+" beside a box: the next clickable thing after it, else whatever
