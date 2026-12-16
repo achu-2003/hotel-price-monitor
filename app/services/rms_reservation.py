@@ -94,6 +94,9 @@ _MARK_BY_LABEL_JS = """([label, mark]) => {
     .filter(e => e.offsetParent !== null && (e.innerText || '').trim().toLowerCase() === want);
   let leaves = find(root);
   if (!leaves.length && root !== document) leaves = find(document);
+  // The label itself, not a row around it: a row whose boxes hold no text
+  // reads as just its label, and its right edge is the far side of the panel.
+  leaves = leaves.filter(e => !leaves.some(o => o !== e && e.contains(o)));
   const mark_it = c => {
     document.querySelectorAll('[data-hpm="' + mark + '"]').forEach(x => x.removeAttribute('data-hpm'));
     c.setAttribute('data-hpm', mark);
@@ -119,7 +122,11 @@ _MARK_BY_LABEL_JS = """([label, mark]) => {
     const widgets = onLine('label.datePickerPlaceholder,.GridRow-Combo,[role=combobox],.k-dropdown,.k-widget,'
                            + '.ui-select-container,.dropdown-toggle');
     // A combo's own filter box before a plain box drawn over the same line.
-    const pick = boxes.find(c => c.closest('.GridRow-Combo, rms-combo-box')) || boxes[0] || widgets[0];
+    // Only one in the same cell as the nearest box, though: on the reservation
+    // page the next panel's boxes share the line too.
+    const near0 = boxes[0] && boxes[0].getBoundingClientRect().left;
+    const pick = boxes.find(c => c.closest('.GridRow-Combo, rms-combo-box')
+                                 && c.getBoundingClientRect().left - near0 < 60) || boxes[0] || widgets[0];
     if (pick) return mark_it(pick);
   }
   for (const leaf of leaves) {
@@ -749,7 +756,7 @@ _MULTI_OPTIONS_JS = """name => {
       .filter(li => !li.classList.contains('ms-select-all') && !li.classList.contains('ms-no-results'))
       .map(li => { const l = li.querySelector('label') || li, box = li.querySelector('input');
                    return {text: (l.innerText || l.textContent || '').trim(), value: box ? box.value : ''}; })
-      .filter(o => o.text && !/^\[?select all\]?$/i.test(o.text)) : [];
+      .filter(o => o.text && !/^\\[?select all\\]?$/i.test(o.text)) : [];
   const opts = fromSelect.length ? fromSelect : fromDrop;
   return {options: opts, button: (btn.innerText || '').trim(), from: fromSelect.length ? 'select' : 'list'};
 }"""
@@ -917,7 +924,8 @@ def _room_type_control(frame):
 
 
 def quick_quote(page, run: QuoteRun, *, check_in: date, check_out: date, adults: int,
-                children: int, room: str, tag: str, rooms: int = 1) -> None:
+                children: int, room: str, tag: str, rooms: int = 1,
+                guest: dict[str, str] | None = None) -> None:
     """Steps 1-4 above. Raises :class:`QuoteStepFailed` naming the step."""
     page.set_viewport_size(_VIEWPORT)
     _wait_for_toolbar(page)
@@ -1003,7 +1011,9 @@ def quick_quote(page, run: QuoteRun, *, check_in: date, check_out: date, adults:
     step("Rate row", lambda: _pick_last_rate(frame, run))
     step("Rooms to book", lambda: _rooms_to_book(frame, rooms, run))
     _shoot(qq_page, run, "Rooms added", tag)
-    _proceed(qq_page, frame, run, tag)
+    shown = _proceed(qq_page, frame, run, tag)
+    if guest is not None:
+        fill_reservation(shown, run, guest, tag)
 
 
 #: The rate grid's rows, found by its "Currency" column: every cell below
@@ -1127,7 +1137,7 @@ def _rooms_to_book(frame, rooms: int, run: QuoteRun) -> str:
 _PROCEED = "button:has-text('Proceed'):visible, a:has-text('Proceed'):visible, input[value='Proceed' i]:visible"
 
 
-def _proceed(qq_page, frame, run: QuoteRun, tag: str) -> None:
+def _proceed(qq_page, frame, run: QuoteRun, tag: str):
     """Click Proceed and picture the page it opens. Nothing is saved by this."""
     pages_before = list(qq_page.context.pages)
     target = None
@@ -1162,6 +1172,159 @@ def _proceed(qq_page, frame, run: QuoteRun, tag: str) -> None:
     run.details["after_proceed_fields"] = [{"frame": f.url, "fields": _fields(f)} for f in shown.frames[:6]]
     run.did("Proceed", "clicked; the next page is open" + (" in a new window" if new else ""))
     _shoot(shown, run, "After Proceed", tag)
+    return shown
+
+
+# -- The reservation page after Proceed ------------------------------------
+#
+# The owner (16 Dec 2026): put the guest's details from the WhatsApp enquiry
+# into the Guest panel, "salesdaddy" into Res By, show a picture -- and do
+# NOT save yet.
+
+RES_BY = "salesdaddy"
+
+_STATES = (
+    "Andaman and Nicobar Islands", "Andhra Pradesh", "Arunachal Pradesh", "Assam", "Bihar",
+    "Chandigarh", "Chhattisgarh", "Dadra and Nagar Haveli", "Daman and Diu", "Delhi", "Goa",
+    "Gujarat", "Haryana", "Himachal Pradesh", "Jammu and Kashmir", "Jharkhand", "Karnataka",
+    "Kerala", "Ladakh", "Lakshadweep", "Madhya Pradesh", "Maharashtra", "Manipur", "Meghalaya",
+    "Mizoram", "Nagaland", "Odisha", "Orissa", "Puducherry", "Pondicherry", "Punjab", "Rajasthan",
+    "Sikkim", "Tamil Nadu", "Tamilnadu", "Telangana", "Tripura", "Uttar Pradesh", "Uttarakhand",
+    "West Bengal",
+)
+_PIN = re.compile(r"(?<!\d)(\d{3})\s?(\d{3})(?!\d)")
+
+
+def split_name(name: str) -> tuple[str, str]:
+    """(Surname, Given): the last word is the surname, the rest given names.
+
+    One word only goes in Surname, which RMS needs.
+    """
+    words = name.split()
+    if not words:
+        return "", ""
+    if len(words) == 1:
+        return words[0], ""
+    return words[-1], " ".join(words[:-1])
+
+
+def split_address(address: str) -> dict[str, str]:
+    """One typed address as RMS's Address Line 1, Town, State and Post Code.
+
+    The six-digit PIN is the post code; a known state's name is the state;
+    the part before it (else the last part) is the town; the rest is line 1.
+    Whatever cannot be told apart stays in line 1, so nothing is lost.
+    """
+    text = " ".join(address.split())
+    out = {"line1": "", "town": "", "state": "", "post_code": ""}
+    pin = _PIN.search(text)
+    if pin:
+        out["post_code"] = pin.group(1) + pin.group(2)
+        text = (text[:pin.start()] + text[pin.end():])
+    parts = [p.strip(" .-") for p in re.split(r"[,\n]", text)]
+    parts = [p for p in parts if p and p.lower() not in ("india", "in")]
+    for i, part in enumerate(parts):
+        for state in _STATES:
+            m = re.search(rf"\b{re.escape(state)}\b", part, re.I)
+            if m:
+                out["state"] = "Tamil Nadu" if state.lower() == "tamilnadu" else state
+                rest = (part[:m.start()] + part[m.end():]).strip(" ,.-")
+                parts[i] = rest
+                break
+        if out["state"]:
+            if not parts[i]:
+                parts.pop(i)
+            break
+    if len(parts) >= 2 or (parts and out["state"]):
+        out["town"] = parts.pop()
+    out["line1"] = ", ".join(parts)
+    return out
+
+
+def local_mobile(mobile: str) -> str:
+    """The number without India's +91 / 0: RMS keeps the country beside it."""
+    digits = re.sub(r"\D", "", mobile)
+    if len(digits) == 12 and digits.startswith("91"):
+        return digits[2:]
+    if len(digits) == 11 and digits.startswith("0"):
+        return digits[1:]
+    return digits
+
+
+def guest_fields(guest: dict[str, str]) -> list[tuple[str, str]]:
+    """(RMS label, value) in the order the page lists them; blanks left out."""
+    surname, given = split_name(guest.get("name", ""))
+    addr = split_address(guest.get("address", ""))
+    pairs = [("Surname", surname), ("Given", given), ("Email", guest.get("email", "").strip()),
+             ("Address Line 1", addr["line1"]), ("Town", addr["town"]), ("State", addr["state"]),
+             ("Post Code", addr["post_code"]), ("Mobile", local_mobile(guest.get("mobile", ""))),
+             ("Res By", RES_BY)]
+    return [(k, v) for k, v in pairs if v]
+
+
+#: The Mobile row holds the country's dial-code combo and then the number:
+#: mark the number box (type=tel) on the label's line.
+_MARK_TEL_JS = """([label, mark]) => {
+  const want = label.toLowerCase();
+  const leaves = [...document.querySelectorAll('td,th,label,span,div,a')]
+    .filter(e => e.offsetParent !== null && (e.innerText || '').trim().toLowerCase() === want);
+  for (const leaf of leaves) {
+    const lr = leaf.getBoundingClientRect(), mid = (lr.top + lr.bottom) / 2;
+    const box = [...document.querySelectorAll('input[type=tel]')].find(c => {
+      const r = c.getBoundingClientRect();
+      return c.offsetParent !== null && r.top <= mid && r.bottom >= mid && r.left >= lr.right - 4
+        && r.left - lr.right < 600; });
+    if (box) {
+      document.querySelectorAll('[data-hpm="' + mark + '"]').forEach(x => x.removeAttribute('data-hpm'));
+      box.setAttribute('data-hpm', mark);
+      return {tag: box.tagName, cls: (box.className || '').toString().slice(0, 80), value: box.value || '',
+              readonly: !!(box.readOnly || box.disabled), combo: false, html: box.outerHTML.slice(0, 300)};
+    }
+  }
+  return null;
+}"""
+
+
+def _fill_box(frame, label: str, value: str, run: QuoteRun) -> str:
+    if label == "Mobile":
+        found = frame.evaluate(_MARK_TEL_JS, [label, "mobile"])
+        found = {"selector": "[data-hpm='mobile']", **found} if found else _mark(frame, label)
+    else:
+        found = _mark(frame, label)
+    if not found:
+        raise QuoteStepFailed(f"could not find the {label} box on the reservation page")
+    run.details.setdefault("guest_boxes", {})[label] = found
+    box = frame.locator(found["selector"])
+    shown = _put_text(frame, box, found, label, value, run)
+    # Address boxes are Google place searches: close any suggestion list so
+    # nothing is picked in place of what was typed.
+    try:
+        frame.page.keyboard.press("Escape")
+    except Exception:  # noqa: BLE001
+        pass
+    if value.lower() not in (shown or "").lower():
+        raise QuoteStepFailed(f"typed {value!r} into {label} but it shows {shown!r}")
+    return shown
+
+
+def fill_reservation(page, run: QuoteRun, guest: dict[str, str], tag: str) -> None:
+    """Fill the guest's details and Res By on the reservation page. Does NOT save."""
+    frame = page.main_frame
+    _settle(frame)
+    # Quick Quote is closed now: searches cover the whole page again.
+    frame.evaluate("() => document.querySelectorAll('[data-hpm-root]')"
+                   ".forEach(x => x.removeAttribute('data-hpm-root'))")
+    for label, value in guest_fields(guest):
+        try:
+            shown = _fill_box(frame, label, value, run)
+        except QuoteStepFailed as exc:
+            raise QuoteStepFailed(f"{label}: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise QuoteStepFailed(f"{label}: {str(exc).splitlines()[0][:200]}") from exc
+        run.did(label, shown)
+    page.wait_for_timeout(1_000)
+    run.details["reservation_fields"] = _fields(frame)
+    _shoot(page, run, "Guest details filled (not saved)", tag)
 
 
 def save_details(run: QuoteRun, tag: str) -> str | None:

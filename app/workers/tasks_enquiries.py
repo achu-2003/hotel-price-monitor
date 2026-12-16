@@ -225,7 +225,9 @@ def rms_quote(enquiry_id: int, waited: int = 0) -> dict[str, Any]:
                                                      "(Rate app page).")
         stay = dict(check_in=enquiry.check_in, check_out=enquiry.check_out, adults=enquiry.adults,
                     children=enquiry.children, room=enquiry.room,
-                    rooms=_rooms_wanted(enquiry.raw_answers))
+                    rooms=_rooms_wanted(enquiry.raw_answers),
+                    guest=dict(name=enquiry.guest_name, mobile=enquiry.mobile, email=enquiry.email,
+                               address=enquiry.address))
         login = dict(login_url=app.login_url, client_number=app.client_number, username=app.username)
         try:
             password = decrypt(app.encrypted_password)
@@ -304,9 +306,12 @@ def rms_quote(enquiry_id: int, waited: int = 0) -> dict[str, Any]:
         picked = {s["step"]: s["detail"] for s in run.steps}
         return _rms_finish(
             enquiry_id, "done",
-            f"Reached the page after Proceed: {picked.get('Room Type', stay['room'])}, "
+            f"Filled the reservation page: {picked.get('Room Type', stay['room'])}, "
             f"{picked.get('Rate row', 'rate')}, {picked.get('Rooms to book', '')}, Bkg Source "
-            f"{picked.get('Bkg Source', rms.BOOKING_SOURCE)}. Nothing was saved in RMS.",
+            f"{picked.get('Bkg Source', rms.BOOKING_SOURCE)}; guest "
+            + ", ".join(f"{k} {picked[k]}" for k in ("Surname", "Given", "Email", "Address Line 1", "Town",
+                                                    "State", "Post Code", "Mobile", "Res By") if k in picked)
+            + ". Not saved in RMS -- see the last picture.",
             run, details,
         )
     finally:
