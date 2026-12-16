@@ -763,8 +763,13 @@ _MULTI_SET_JS = """value => {
 }"""
 
 
-def _multi_select(frame, name: str, want: Callable[[list[str]], str | None], run: QuoteRun) -> str | None:
-    """Pick one option of a multiple-select filter; None if there is no such filter."""
+def _multi_select(frame, name: str, want: Callable[[list[str]], str | None], run: QuoteRun,
+                  wait: int = 15, empty_ok: bool = False) -> str | None:
+    """Pick one option of a multiple-select filter; None if there is no such filter.
+
+    With ``empty_ok``, a list still empty after ``wait`` seconds is closed
+    again and ``""`` returned instead of failing.
+    """
     info = frame.evaluate(_MULTI_OPTIONS_JS, name)
     run.details.setdefault("multi_selects", {})[name] = info
     if not info:
@@ -776,15 +781,22 @@ def _multi_select(frame, name: str, want: Callable[[list[str]], str | None], run
         # dates are in (16 Dec 2026): open it and wait for the rooms.
         _click_quick(frame.locator("[data-hpm='ms-button']"))
         opened = True
-        for _ in range(15):
+        for _ in range(wait):
             frame.wait_for_timeout(1_000)
             info = frame.evaluate(_MULTI_OPTIONS_JS, name) or info
             texts = [o["text"] for o in info["options"] if o["text"]]
             if texts:
                 break
         run.details["multi_selects"][f"{name} (after opening)"] = info
+        if not texts and empty_ok:
+            try:
+                if frame.locator(".ms-drop:visible").count():
+                    _click_quick(frame.locator("[data-hpm='ms-button']"))
+            except Exception:  # noqa: BLE001
+                pass
+            return ""
         if not texts:
-            raise QuoteStepFailed(f"{name}: opened the list and waited 15 s, but RMS listed no rooms")
+            raise QuoteStepFailed(f"{name}: opened the list and waited {wait} s, but RMS listed no rooms")
     pick = want(texts)
     if pick is None:
         raise QuoteStepFailed(f"{name}: none of these fits: {', '.join(texts[:40])}")
@@ -915,8 +927,9 @@ def quick_quote(page, run: QuoteRun, *, check_in: date, check_out: date, adults:
 
     step("Bkg Source", source)
 
-    def room_type() -> str:
-        picked = _multi_select(frame, "Room Type", lambda opts: room_choice(room, opts), run)
+    def room_type(before_quote: bool) -> str:
+        picked = _multi_select(frame, "Room Type", lambda opts: room_choice(room, opts), run,
+                               wait=5 if before_quote else 15, empty_ok=before_quote)
         if picked is not None:
             return picked
         control = _room_type_control(frame)
@@ -925,19 +938,28 @@ def quick_quote(page, run: QuoteRun, *, check_in: date, check_out: date, adults:
         return _choose(frame, qq_page, control, lambda opts: room_choice(room, opts),
                        f"Room Type for {room!r}", run)
 
-    step("Room Type", room_type)
-    _shoot(qq_page, run, "Details filled in", tag)
+    def get_quote(what: str) -> None:
+        button = frame.locator("button:has-text('Get Quote'), input[value='Get Quote'], a:has-text('Get Quote')").first
+        if not _click(button, "Get Quote", run):
+            raise QuoteStepFailed(f"could not click Get Quote ({_describe(button)})")
+        try:
+            qq_page.wait_for_load_state("networkidle", timeout=15_000)
+        except Exception:  # noqa: BLE001 -- Angular keeps polling; the pause below is the wait
+            pass
+        qq_page.wait_for_timeout(3_000)
+        run.details["after_quote_fields"] = _fields(frame)
+        run.did("Get Quote", what)
 
-    button = frame.locator("button:has-text('Get Quote'), input[value='Get Quote'], a:has-text('Get Quote')").first
-    if not _click(button, "Get Quote", run):
-        raise QuoteStepFailed(f"could not click Get Quote ({_describe(button)})")
-    try:
-        qq_page.wait_for_load_state("networkidle", timeout=15_000)
-    except Exception:  # noqa: BLE001 -- Angular keeps polling; the pause below is the wait
-        pass
-    qq_page.wait_for_timeout(3_000)
-    run.details["after_quote_fields"] = _fields(frame)
-    run.did("Get Quote", "clicked")
+    # The Room Type filter sits over the results and RMS fills it from a
+    # quote, so on AGS it is empty until Get Quote is pressed (16 Dec 2026):
+    # then quote, choose the room, and quote again for that room alone.
+    step("Room Type", lambda: room_type(before_quote=True) or "not listed yet; Get Quote first")
+    picked = not run.steps[-1]["detail"].startswith("not listed yet")
+    _shoot(qq_page, run, "Details filled in", tag)
+    get_quote("clicked")
+    if not picked:
+        step("Room Type", lambda: room_type(before_quote=False))
+        get_quote("clicked again, for that room only")
     _shoot(qq_page, run, "After Get Quote", tag)
 
     step("Rate row", lambda: _pick_last_rate(frame, run))
