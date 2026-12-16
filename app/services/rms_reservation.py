@@ -736,19 +736,46 @@ _MULTI_OPTIONS_JS = """name => {
     ? parent.previousElementSibling : null;
   if (select) { document.querySelectorAll('[data-hpm="ms-select"]').forEach(x => x.removeAttribute('data-hpm'));
                 select.setAttribute('data-hpm', 'ms-select'); }
-  const opts = select ? [...select.options].map(o => ({text: (o.text || '').trim(), value: o.value}))
-    : [...parent.querySelectorAll('.ms-drop li label')].map(l => ({text: (l.innerText || '').trim(), value: ''}));
-  return {options: opts, button: (btn.innerText || '').trim()};
+  // RMS leaves the hidden <select> empty and draws the rooms only as the
+  // drop-down's checkboxes (16 Dec 2026), and the drop-down may hang off
+  // <body> rather than sit beside its button: read whichever has them.
+  const drop = (parent && parent.querySelector('.ms-drop'))
+    || [...document.querySelectorAll('.ms-drop')].find(d => d.offsetParent !== null) || null;
+  document.querySelectorAll('[data-hpm="ms-drop"]').forEach(x => x.removeAttribute('data-hpm'));
+  if (drop) drop.setAttribute('data-hpm', 'ms-drop');
+  const fromSelect = select ? [...select.options].map(o => ({text: (o.text || '').trim(), value: o.value}))
+                                                 .filter(o => o.text) : [];
+  const fromDrop = drop ? [...drop.querySelectorAll('li')]
+      .filter(li => !li.classList.contains('ms-select-all') && !li.classList.contains('ms-no-results'))
+      .map(li => { const l = li.querySelector('label') || li, box = li.querySelector('input');
+                   return {text: (l.innerText || l.textContent || '').trim(), value: box ? box.value : ''}; })
+      .filter(o => o.text && !/^\[?select all\]?$/i.test(o.text)) : [];
+  const opts = fromSelect.length ? fromSelect : fromDrop;
+  return {options: opts, button: (btn.innerText || '').trim(), from: fromSelect.length ? 'select' : 'list'};
 }"""
 
 _MULTI_PICK_JS = """([text]) => {
   const btn = document.querySelector('[data-hpm="ms-button"]'); if (!btn) return false;
   const parent = btn.closest('.ms-parent');
-  const label = [...parent.querySelectorAll('.ms-drop li label')].find(l => (l.innerText || '').trim() === text);
+  const drop = document.querySelector('[data-hpm="ms-drop"]') || (parent && parent.querySelector('.ms-drop'));
+  if (!drop) return false;
+  const label = [...drop.querySelectorAll('li label')]
+    .find(l => (l.innerText || l.textContent || '').trim() === text);
   if (!label) return false;
   document.querySelectorAll('[data-hpm="ms-option"]').forEach(x => x.removeAttribute('data-hpm'));
   label.setAttribute('data-hpm', 'ms-option');
   const box = label.querySelector('input'); return box ? box.checked : null;
+}"""
+
+_MULTI_TICKED_JS = """() => {
+  const l = document.querySelector('[data-hpm="ms-option"]'), box = l && l.querySelector('input');
+  return box ? box.checked : null;
+}"""
+
+_MULTI_TICK_JS = """() => {
+  const l = document.querySelector('[data-hpm="ms-option"]'), box = l && l.querySelector('input');
+  if (box && !box.checked) box.click();
+  return box ? box.checked : null;
 }"""
 
 _MULTI_SET_JS = """value => {
@@ -761,6 +788,12 @@ _MULTI_SET_JS = """value => {
   try { $(s).multipleSelect('refresh'); } catch (x) {}
   return true;
 }"""
+
+
+def _drop_open(frame) -> bool:
+    """Is the multiple-select's list showing (ours if marked, else any)?"""
+    marked = frame.locator("[data-hpm='ms-drop']:visible")
+    return bool(marked.count() or frame.locator(".ms-drop:visible").count())
 
 
 def _multi_select(frame, name: str, want: Callable[[list[str]], str | None], run: QuoteRun,
@@ -790,7 +823,7 @@ def _multi_select(frame, name: str, want: Callable[[list[str]], str | None], run
         run.details["multi_selects"][f"{name} (after opening)"] = info
         if not texts and empty_ok:
             try:
-                if frame.locator(".ms-drop:visible").count():
+                if _drop_open(frame):
                     _click_quick(frame.locator("[data-hpm='ms-button']"))
             except Exception:  # noqa: BLE001
                 pass
@@ -801,7 +834,7 @@ def _multi_select(frame, name: str, want: Callable[[list[str]], str | None], run
     if pick is None:
         raise QuoteStepFailed(f"{name}: none of these fits: {', '.join(texts[:40])}")
     value = next((o["value"] for o in info["options"] if o["text"] == pick), "")
-    if not (opened and frame.locator(".ms-drop:visible").count()):
+    if not (opened and _drop_open(frame)):
         _click_quick(frame.locator("[data-hpm='ms-button']"))
     frame.wait_for_timeout(800)
     checked = frame.evaluate(_MULTI_PICK_JS, [pick])
@@ -811,9 +844,14 @@ def _multi_select(frame, name: str, want: Callable[[list[str]], str | None], run
     elif checked is None or not checked:
         _click_quick(frame.locator("[data-hpm='ms-option']"))
     frame.wait_for_timeout(800)
+    # A click that did not tick it (the list hangs off <body>, under RMS's
+    # own layers): tick the checkbox itself, which fires the same change.
+    if frame.evaluate(_MULTI_TICKED_JS) is False:
+        frame.evaluate(_MULTI_TICK_JS)
+        frame.wait_for_timeout(800)
     # Close the list (a second press on the button, as a person would).
     try:
-        if frame.locator(".ms-drop:visible").count():
+        if _drop_open(frame):
             _click_quick(frame.locator("[data-hpm='ms-button']"))
     except Exception:  # noqa: BLE001
         pass
