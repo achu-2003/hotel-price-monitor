@@ -174,6 +174,10 @@ async def start_rms_quote(
     enquiry.rms_state = "running"
     enquiry.rms_message = "Signing in to RMS…"
     enquiry.rms_updated_at = datetime.now(UTC)
+    # A new attempt shows only its own pictures and page details, never the
+    # last attempt's (which made a "busy" stop look like an old failure).
+    enquiry.rms_shots = []
+    enquiry.rms_details_path = None
     await record_audit(
         session, user=user, action="enquiry.rms_quote", entity="booking_enquiry",
         entity_id=enquiry.id, before=None, after={"room": enquiry.room}, request=request,

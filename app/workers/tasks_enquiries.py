@@ -173,8 +173,32 @@ def _rooms_wanted(answers: dict | None) -> int:
     return 1
 
 
+#: How often a quote that found a rate update driving RMS looks again, and
+#: how long it keeps looking. A rate run holds RMS for at most
+#: ``tasks_repricing._LOCK_SECONDS`` (11 min), and while a quote waits no
+#: new automatic run starts (``tasks_repricing.quote_waiting``), so 15
+#: minutes is enough for the one already going to finish.
+_QUOTE_WAIT_STEP = 20
+_QUOTE_WAIT_MAX = 15 * 60
+
+
+def _rms_waiting(enquiry_id: int, waited: int) -> None:
+    """Keep the enquiry "running", with a message that says what it waits for."""
+    from datetime import UTC, datetime
+
+    so_far = f" ({waited // 60} min so far)" if waited >= 60 else ""
+    with sync_session() as session:
+        row = session.get(BookingEnquiry, enquiry_id)
+        if row is not None:
+            row.rms_state = "running"
+            row.rms_message = (f"Waiting for a rate update to finish{so_far}; "
+                               "the quote starts by itself straight after.")
+            row.rms_updated_at = datetime.now(UTC)
+            session.commit()
+
+
 @shared_task(name="enquiries.rms_quote", ignore_result=True, soft_time_limit=660, time_limit=720)
-def rms_quote(enquiry_id: int) -> dict[str, Any]:
+def rms_quote(enquiry_id: int, waited: int = 0) -> dict[str, Any]:
     import json
     from datetime import UTC, datetime
     from uuid import uuid4
@@ -217,8 +241,28 @@ def rms_quote(enquiry_id: int) -> dict[str, Any]:
 
     busy = state.read(owner, repricing.KIND)
     if (busy and busy.get("status") == "running") or not repricing._take_lock(owner):
-        return _rms_finish(enquiry_id, "failed", "RMS is busy with a rate update right now. "
-                                                 "Press the button again in a few minutes.")
+        # A rate update is driving RMS. Wait for it rather than fail: look
+        # again shortly, and meanwhile hold back any new automatic run so
+        # this one gets RMS next (it starts that run itself when done).
+        if waited >= _QUOTE_WAIT_MAX:
+            repricing.quote_done_waiting(owner)
+            return _rms_finish(enquiry_id, "failed",
+                               f"RMS stayed busy with rate updates for {_QUOTE_WAIT_MAX // 60} minutes. "
+                               "Press the button again.")
+        repricing.quote_waiting(owner, _QUOTE_WAIT_STEP * 3)
+        _rms_waiting(enquiry_id, waited)
+        rms_quote.apply_async(args=[enquiry_id], kwargs={"waited": waited + _QUOTE_WAIT_STEP},
+                              countdown=_QUOTE_WAIT_STEP, queue="browser")
+        log.info("rms_quote_waiting", enquiry_id=enquiry_id, waited=waited)
+        return {"status": "waiting", "waited": waited}
+    repricing.quote_done_waiting(owner)
+    if waited:  # the wait is over: say what is happening now
+        with sync_session() as session:
+            row = session.get(BookingEnquiry, enquiry_id)
+            if row is not None:
+                row.rms_message = "Signing in to RMS…"
+                row.rms_updated_at = datetime.now(UTC)
+                session.commit()
     run = rms.QuoteRun()
     tag = f"e{enquiry_id}"
     try:

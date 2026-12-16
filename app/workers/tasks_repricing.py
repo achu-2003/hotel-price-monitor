@@ -483,6 +483,34 @@ def _release_lock(owner_user_id: int) -> None:
         pass
 
 
+def _quote_key(owner_user_id: int) -> str:
+    return f"rate_app:quote_waiting:{owner_user_id}"
+
+
+def quote_waiting(owner_user_id: int, seconds: int) -> None:
+    """An RMS quote is queued behind the run that holds RMS: until it has had
+    its turn, an automatic run defers (leaves its rerun note) instead of
+    taking RMS again. Expires on its own if the quote task dies."""
+    try:
+        get_redis().set(_quote_key(owner_user_id), "1", ex=seconds)
+    except Exception as exc:  # noqa: BLE001 -- the quote still retries
+        log.warning("quote_waiting_unrecorded", error=str(exc)[:200])
+
+
+def quote_done_waiting(owner_user_id: int) -> None:
+    try:
+        get_redis().delete(_quote_key(owner_user_id))
+    except Exception:  # noqa: BLE001 -- it expires on its own
+        pass
+
+
+def _quote_is_waiting(owner_user_id: int) -> bool:
+    try:
+        return bool(get_redis().exists(_quote_key(owner_user_id)))
+    except Exception:  # noqa: BLE001 -- no Redis: runs go as before
+        return False
+
+
 def _ask_rerun(owner_user_id: int) -> None:
     try:
         get_redis().set(_rerun_key(owner_user_id), "1", ex=_LOCK_SECONDS * 2)
@@ -533,7 +561,8 @@ def run_repricing(owner_user_id: int, mode: str = "manual",
     """
     if mode == "auto":
         busy = state.read(owner_user_id, KIND)
-        if (busy and busy.get("status") == "running") or not _take_lock(owner_user_id):
+        if (busy and busy.get("status") == "running") or _quote_is_waiting(owner_user_id) \
+                or not _take_lock(owner_user_id):
             _ask_rerun(owner_user_id)
             log.info("repricing_run_deferred", owner_user_id=owner_user_id, trigger=trigger)
             return {"status": "deferred", "trigger": trigger}
