@@ -94,6 +94,34 @@ _MARK_BY_LABEL_JS = """([label, mark]) => {
     .filter(e => e.offsetParent !== null && (e.innerText || '').trim().toLowerCase() === want);
   let leaves = find(root);
   if (!leaves.length && root !== document) leaves = find(document);
+  const mark_it = c => {
+    document.querySelectorAll('[data-hpm="' + mark + '"]').forEach(x => x.removeAttribute('data-hpm'));
+    c.setAttribute('data-hpm', mark);
+    return {tag: c.tagName, cls: (c.className || '').toString().slice(0, 80),
+            value: (c.value || c.innerText || '').toString().slice(0, 60),
+            readonly: !!(c.readOnly || c.disabled),
+            combo: !!c.closest('.GridRow-Combo, rms-combo-box'),
+            html: c.outerHTML.slice(0, 300)};
+  };
+  // Quick Quote's grid keeps its row names in one column and the boxes in
+  // another (a pinned column), so the box that belongs to a name is the one
+  // on the same line, to its right -- not the next one in the page's order,
+  // which was the Nights box for every row (16 Dec 2026).
+  for (const leaf of leaves) {
+    const lr = leaf.getBoundingClientRect(), mid = (lr.top + lr.bottom) / 2;
+    const scope = leaf.closest('[data-hpm-root]') || root;
+    const onLine = sel => [...scope.querySelectorAll(sel)].filter(c => {
+      if (c.offsetParent === null || leaf.contains(c)) return false;
+      const r = c.getBoundingClientRect();
+      return r.width > 0 && r.top <= mid && r.bottom >= mid && r.left >= lr.right - 4 && r.left - lr.right < 450;
+    }).sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+    const boxes = onLine('input:not([type=hidden]),select,textarea');
+    const widgets = onLine('label.datePickerPlaceholder,.GridRow-Combo,[role=combobox],.k-dropdown,.k-widget,'
+                           + '.ui-select-container,.dropdown-toggle');
+    // A combo's own filter box before a plain box drawn over the same line.
+    const pick = boxes.find(c => c.closest('.GridRow-Combo, rms-combo-box')) || boxes[0] || widgets[0];
+    if (pick) return mark_it(pick);
+  }
   for (const leaf of leaves) {
     let node = leaf;
     for (let i = 0; i < 5 && node; i++, node = node.parentElement) {
@@ -109,15 +137,7 @@ _MARK_BY_LABEL_JS = """([label, mark]) => {
       const controls = near('input:not([type=hidden]),select,textarea').concat(
         near('label.datePickerPlaceholder,.GridRow-Combo,[role=combobox],.k-dropdown,.k-widget,'
              + '.ui-select-container,.dropdown-toggle'));
-      if (controls.length) {
-        const c = controls[0];
-        document.querySelectorAll('[data-hpm="' + mark + '"]').forEach(x => x.removeAttribute('data-hpm'));
-        c.setAttribute('data-hpm', mark);
-        return {tag: c.tagName, cls: (c.className || '').toString().slice(0, 80),
-                value: (c.value || c.innerText || '').toString().slice(0, 60),
-                readonly: !!(c.readOnly || c.disabled),
-                html: c.outerHTML.slice(0, 300)};
-      }
+      if (controls.length) return mark_it(controls[0]);
     }
   }
   return null;
@@ -840,7 +860,7 @@ def quick_quote(page, run: QuoteRun, *, check_in: date, check_out: date, adults:
         if not found:
             raise QuoteStepFailed("could not find the Bkg Source box")
         run.details.setdefault("boxes", {})["Bkg Source"] = found
-        if "RMSComboInput" in found["cls"] or found["tag"] == "DIV":
+        if "RMSComboInput" in found["cls"] or found["tag"] == "DIV" or found.get("combo"):
             return _rms_combo(frame, found, _booking_source, f"Bkg Source: {BOOKING_SOURCE}", run)
         return _choose(frame, qq_page, frame.locator(found["selector"]), _booking_source,
                        f"Bkg Source: {BOOKING_SOURCE}", run)
