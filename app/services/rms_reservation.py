@@ -525,8 +525,29 @@ _PICKER_DATE_JS = """([sel, iso]) => {
 }"""
 
 
-def _set_date(frame, label: str, d: date, run: QuoteRun) -> str:
-    """Quick Quote shows a date as a label; a click on it builds the picker's box."""
+_TIME = re.compile(r"\d{1,2}:\d{2}\s*[AP]M", re.I)
+
+
+def _time_of(text: str) -> str | None:
+    """The time in "Tue, 15 Dec 2026 - 12:00 PM", as RMS writes it."""
+    m = _TIME.search(text or "")
+    return m.group(0).upper() if m else None
+
+
+def _with_time(text: str, time: str | None) -> str:
+    """``text`` with its time made ``time`` (added after " - " if it had none)."""
+    if not time:
+        return text
+    return _TIME.sub(time, text, count=1) if _TIME.search(text) else f"{text} - {time}"
+
+
+def _set_date(frame, label: str, d: date, run: QuoteRun, keep_time: str | None = None,
+              retry: bool = True) -> str:
+    """Quick Quote shows a date as a label; a click on it builds the picker's box.
+
+    ``keep_time`` is the time the date must keep (Quick Quote's own check-in or
+    check-out time): typing a new date can drop it to 12:00 AM (16 Dec 2026).
+    """
     found = _mark(frame, label)
     if not found:
         raise QuoteStepFailed(f"could not find the {label} box")
@@ -551,7 +572,7 @@ def _set_date(frame, label: str, d: date, run: QuoteRun) -> str:
         if now is not None:
             run.did(f"{label} (date picker)", now)
     if not now or not _shows(now, d):
-        now = _put_text(frame, box, found, label, restyle_date(current, was, d), run)
+        now = _put_text(frame, box, found, label, _with_time(restyle_date(current, was, d), keep_time), run)
     try:
         frame.locator(found["selector"]).press("Tab", timeout=3_000)
     except Exception:  # noqa: BLE001 -- the box may already have closed into a label
@@ -563,6 +584,13 @@ def _set_date(frame, label: str, d: date, run: QuoteRun) -> str:
         shown = _value(frame.locator(after["selector"]), after) or shown
     if not _shows(shown, d):
         raise QuoteStepFailed(f"set {label} to {_rms_date(d)} but it shows {shown!r}")
+    got = _time_of(shown)
+    if keep_time and got and got != keep_time.upper():
+        if retry:
+            run.did(f"{label} (time)", f"RMS showed {got}; putting {keep_time} back")
+            return _set_date(frame, label, d, run, keep_time, retry=False)
+        # The date is right; a quote is priced by the night, so go on and say so.
+        run.did(f"{label} (time)", f"RMS keeps {got}, not {keep_time}")
     return shown
 
 
@@ -742,11 +770,27 @@ def _multi_select(frame, name: str, want: Callable[[list[str]], str | None], run
     if not info:
         return None
     texts = [o["text"] for o in info["options"] if o["text"]]
+    opened = False
+    if not texts:
+        # RMS fills the list only once it is opened, or a moment after the
+        # dates are in (16 Dec 2026): open it and wait for the rooms.
+        _click_quick(frame.locator("[data-hpm='ms-button']"))
+        opened = True
+        for _ in range(15):
+            frame.wait_for_timeout(1_000)
+            info = frame.evaluate(_MULTI_OPTIONS_JS, name) or info
+            texts = [o["text"] for o in info["options"] if o["text"]]
+            if texts:
+                break
+        run.details["multi_selects"][f"{name} (after opening)"] = info
+        if not texts:
+            raise QuoteStepFailed(f"{name}: opened the list and waited 15 s, but RMS listed no rooms")
     pick = want(texts)
     if pick is None:
         raise QuoteStepFailed(f"{name}: none of these fits: {', '.join(texts[:40])}")
     value = next((o["value"] for o in info["options"] if o["text"] == pick), "")
-    _click_quick(frame.locator("[data-hpm='ms-button']"))
+    if not (opened and frame.locator(".ms-drop:visible").count()):
+        _click_quick(frame.locator("[data-hpm='ms-button']"))
     frame.wait_for_timeout(800)
     checked = frame.evaluate(_MULTI_PICK_JS, [pick])
     if checked is False:
@@ -850,8 +894,12 @@ def quick_quote(page, run: QuoteRun, *, check_in: date, check_out: date, adults:
             raise QuoteStepFailed(f"{name}: {str(exc).splitlines()[0][:200]}") from exc
         run.did(name, detail or "")
 
-    step("Arrival", lambda: _set_date(frame, "Arrival", check_in, run))
-    step("Departure", lambda: _set_date(frame, "Departure", check_out, run))
+    # Quick Quote opens on the property's own check-in and check-out times;
+    # read them before any date changes (a new Arrival resets Departure).
+    times = {name: _time_of((_mark(frame, name) or {}).get("value", "")) for name in ("Arrival", "Departure")}
+    run.details["times"] = times
+    step("Arrival", lambda: _set_date(frame, "Arrival", check_in, run, times["Arrival"]))
+    step("Departure", lambda: _set_date(frame, "Departure", check_out, run, times["Departure"]))
     step("Adults", lambda: _set_number(frame, "Adults", adults, run))
     step("Children", lambda: _set_number(frame, "Children", children, run))
 

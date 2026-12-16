@@ -62,3 +62,13 @@ def test_a_date_picker_keeps_its_own_style_and_time():
     assert restyle_date("15/12/2026 12:00 PM", was, to) == "27/12/2026 12:00 PM"
     assert restyle_date("15-Dec-2026", was, to) == "27-Dec-2026"
     assert restyle_date("", None, to) == "Sun, 27 Dec 2026"
+
+
+def test_a_date_keeps_quick_quotes_own_time():
+    from app.services.rms_reservation import _time_of, _with_time
+
+    assert _time_of("Wed, 16 Dec 2026 - 12:00 PM") == "12:00 PM"
+    assert _time_of("Wed, 16 Dec 2026") is None
+    assert _with_time("Fri, 25 Dec 2026 - 12:00 AM", "12:00 PM") == "Fri, 25 Dec 2026 - 12:00 PM"
+    assert _with_time("Fri, 25 Dec 2026", "10:00 AM") == "Fri, 25 Dec 2026 - 10:00 AM"
+    assert _with_time("Fri, 25 Dec 2026 - 12:00 AM", None) == "Fri, 25 Dec 2026 - 12:00 AM"
