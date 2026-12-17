@@ -1467,8 +1467,28 @@ _MARK_SAVE_JS = """() => {
 _AFTER_SAVE_JS = """() => [...document.querySelectorAll(
     '.toast,.toast-message,.toast-error,.alert,.swal2-popup,.swal-modal,.modal.show,.modal.in,.bootbox,'
     + '.k-notification,.text-danger,.error,.invalid-feedback,[role=alert],[role=dialog]')]
-  .filter(e => e.offsetParent !== null || getComputedStyle(e).position === 'fixed')
+  .filter(e => { const s = getComputedStyle(e), r = e.getBoundingClientRect();
+                 return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; })
   .map(e => (e.innerText || '').trim().replace(/\\s+/g, ' ')).filter(t => t).slice(0, 8)"""
+
+#: The "Yes" of the question RMS put up: the last visible button so named.
+_MARK_YES_JS = """() => {
+  const yes = [...document.querySelectorAll('button,a,input[type=button],input[type=submit],[role=button]')]
+    .filter(e => { const r = e.getBoundingClientRect();
+                   return r.width > 0 && r.height > 0 && (e.innerText || e.value || '').trim().toLowerCase() === 'yes'; });
+  document.querySelectorAll('[data-hpm="yes"]').forEach(x => x.removeAttribute('data-hpm'));
+  if (!yes.length) return false;
+  yes[yes.length - 1].setAttribute('data-hpm', 'yes');
+  return true;
+}"""
+
+
+def over_capacity_question(said: list[str]) -> bool:
+    """RMS asking to save more guests than the room holds ("You have 4 people
+    trying to occupy a Room No that only allows 3 occupants ... Are you sure
+    you want to proceed?"). The owner (17 Dec 2026): answer Yes."""
+    text = " ".join(said).lower()
+    return "occupants" in text and "proceed" in text
 
 
 #: What sits in the top-right toolbar, for when Save is not recognised.
@@ -1491,13 +1511,26 @@ def _save(frame, page, run: QuoteRun, tag: str) -> str:
     run.details["save_clicked"] = True
     number = None
     said: list[str] = []
-    for _ in range(25):
+    answered = False
+    for _ in range(30):
         page.wait_for_timeout(1_000)
         now = frame.evaluate(_RES_NO_JS) or ""
         if now and now != before and re.search(r"\d", now):
             number = re.search(r"\d+", now).group(0)
             break
         said = frame.evaluate(_AFTER_SAVE_JS)
+        if not answered and over_capacity_question(said):
+            # More guests than the room holds: the owner's rule is to save
+            # anyway (Unconfirmed); staff sort out the beds on the call.
+            run.details["over_capacity"] = " | ".join(said)[:400]
+            _shoot(page, run, "RMS asked: more guests than the room holds", tag)
+            if not frame.evaluate(_MARK_YES_JS) or not _click(frame.locator("[data-hpm='yes']"), "Yes", run):
+                raise QuoteStepFailed("RMS asked about more guests than the room holds, "
+                                      "but its Yes button could not be clicked")
+            answered = True
+            run.did("Over room capacity", "RMS asked; pressed Yes")
+            said = []
+            continue
         if said and any(w in " ".join(said).lower() for w in ("error", "required", "invalid", "fail",
                                                                "cannot", "not allowed", "?")):
             break

@@ -75,3 +75,13 @@ def test_a_town_and_state_the_guest_gave_win_over_the_address():
 ])
 def test_the_meal_plan_option_is_found_by_its_code(code, options, pick):
     assert meal_plan_choice(code, options) == pick
+
+
+def test_only_rmss_over_capacity_question_is_answered_yes():
+    from app.services.rms_reservation import over_capacity_question
+
+    assert over_capacity_question([
+        "You have 4 people trying to occupy a Room No that only allows 3 occupants. "
+        "Are you sure you want to proceed? Yes No"])
+    assert not over_capacity_question(["Are you sure you want to cancel this reservation? Yes No"])
+    assert not over_capacity_question(["Surname is required"])

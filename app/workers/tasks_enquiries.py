@@ -323,6 +323,8 @@ def rms_quote(enquiry_id: int, waited: int = 0) -> dict[str, Any]:
             f"{picked.get('Bkg Source', rms.BOOKING_SOURCE)}, Meal Plan {picked.get('Meal Plan', 'as RMS had it')}; guest "
             + ", ".join(f"{k} {picked[k]}" for k in ("Surname", "Given", "Email", "Address Line 1", "Town",
                                                     "State", "Post Code", "Mobile", "Res By") if k in picked)
+            + (". MORE GUESTS THAN THE ROOM HOLDS -- RMS asked and the run pressed Yes; sort out "
+               "the beds or a second room with the guest" if run.details.get("over_capacity") else "")
             + (". Status Unconfirmed; the room rate is RMS's own -- check it in RMS." if res_no
                else ". Not saved in RMS -- see the last picture."),
             run, details, res_no=res_no,
