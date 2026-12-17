@@ -114,6 +114,9 @@ def ingest(lead_id: str) -> dict[str, Any]:
                 children=result.children,
                 email=result.email,
                 address=result.address,
+                town=result.town or None,
+                state=result.state or None,
+                meal_plan=result.meal_plan,
                 raw_answers=result.raw,
             )
             .on_conflict_do_nothing(constraint="uq_booking_enquiries_lead_stay")
@@ -138,7 +141,8 @@ def ingest(lead_id: str) -> dict[str, Any]:
 # run that comes due meanwhile is not lost: it leaves its note and runs as
 # soon as this lets go (``tasks_repricing._ask_rerun``).
 
-def _rms_finish(enquiry_id: int, state_: str, message: str, run=None, details_path=None) -> dict[str, Any]:
+def _rms_finish(enquiry_id: int, state_: str, message: str, run=None, details_path=None,
+                res_no: str | None = None) -> dict[str, Any]:
     from datetime import UTC, datetime
 
     with sync_session() as session:
@@ -150,6 +154,8 @@ def _rms_finish(enquiry_id: int, state_: str, message: str, run=None, details_pa
                 row.rms_shots = run.shots
             if details_path:
                 row.rms_details_path = details_path
+            if res_no:
+                row.rms_res_no = res_no[:40]
             row.rms_updated_at = datetime.now(UTC)
             session.commit()
     log.info("rms_quote_finished", enquiry_id=enquiry_id, state=state_, message=message[:300])
@@ -227,7 +233,11 @@ def rms_quote(enquiry_id: int, waited: int = 0) -> dict[str, Any]:
                     children=enquiry.children, room=enquiry.room,
                     rooms=_rooms_wanted(enquiry.raw_answers),
                     guest=dict(name=enquiry.guest_name, mobile=enquiry.mobile, email=enquiry.email,
-                               address=enquiry.address))
+                               address=enquiry.address, town=enquiry.town or "",
+                               state=enquiry.state or "", meal_plan=enquiry.meal_plan or ""))
+        if enquiry.rms_res_no:
+            return _rms_finish(enquiry_id, "done", f"Already saved in RMS as Res No {enquiry.rms_res_no}; "
+                                                   "not booked again.")
         login = dict(login_url=app.login_url, client_number=app.client_number, username=app.username)
         try:
             password = decrypt(app.encrypted_password)
@@ -302,17 +312,20 @@ def rms_quote(enquiry_id: int, waited: int = 0) -> dict[str, Any]:
             return _rms_finish(enquiry_id, "failed",
                                f"Stopped at: {run.details['failed']}. Done before that: {done or 'nothing'}."
                                + (f" Clicks that did not land: {snags}." if snags else ""),
-                               run, details)
+                               run, details, res_no=run.details.get("res_no"))
         picked = {s["step"]: s["detail"] for s in run.steps}
+        res_no = run.details.get("res_no")
         return _rms_finish(
             enquiry_id, "done",
-            f"Filled the reservation page: {picked.get('Room Type', stay['room'])}, "
+            (f"Saved in RMS as Res No {res_no}: " if res_no else "Filled the reservation page: ")
+            + f"{picked.get('Room Type', stay['room'])}, "
             f"{picked.get('Rate row', 'rate')}, {picked.get('Rooms to book', '')}, Bkg Source "
-            f"{picked.get('Bkg Source', rms.BOOKING_SOURCE)}; guest "
+            f"{picked.get('Bkg Source', rms.BOOKING_SOURCE)}, Meal Plan {picked.get('Meal Plan', 'as RMS had it')}; guest "
             + ", ".join(f"{k} {picked[k]}" for k in ("Surname", "Given", "Email", "Address Line 1", "Town",
                                                     "State", "Post Code", "Mobile", "Res By") if k in picked)
-            + ". Not saved in RMS -- see the last picture.",
-            run, details,
+            + (". Status Unconfirmed; the room rate is RMS's own -- check it in RMS." if res_no
+               else ". Not saved in RMS -- see the last picture."),
+            run, details, res_no=res_no,
         )
     finally:
         repricing._release_lock(owner)

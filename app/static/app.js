@@ -885,6 +885,7 @@
   });
   document.querySelectorAll("button.rms-quote-start").forEach(function (button) {
     button.addEventListener("click", async function () {
+      if (!window.confirm("This saves a real reservation in RMS (Unconfirmed), at RMS's own rate. Continue?")) return;
       button.disabled = true;
       const cell = button.closest("td.rms-quote");
       const message = cell.querySelector(".rms-quote-message");

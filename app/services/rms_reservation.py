@@ -688,7 +688,7 @@ def _new_texts(frame, before: set[str], seconds: int = 10) -> list[str]:
 
 
 def _rms_combo(frame, found: dict, want: Callable[[list[str]], str | None], what: str,
-               run: QuoteRun) -> str:
+               run: QuoteRun, typed: str = "Direct") -> str:
     """RMS's own combo box (a filter box and a ▾): open it, take the option by
     its text from whatever list appeared."""
     combo = frame.evaluate(_COMBO_OPENER_JS, found["selector"])
@@ -707,7 +707,7 @@ def _rms_combo(frame, found: dict, want: Callable[[list[str]], str | None], what
             if not box.evaluate(_FOCUS_JS):
                 _click_quick(box)
             frame.page.keyboard.press("Control+a")
-            frame.page.keyboard.type("Direct", delay=60)
+            frame.page.keyboard.type(typed, delay=60)
         except Exception as exc:  # noqa: BLE001
             run.details.setdefault("type_problems", {})[what] = str(exc).splitlines()[0][:200]
         fresh = _new_texts(frame, before) or fresh
@@ -1178,8 +1178,10 @@ def _proceed(qq_page, frame, run: QuoteRun, tag: str):
 # -- The reservation page after Proceed ------------------------------------
 #
 # The owner (16 Dec 2026): put the guest's details from the WhatsApp enquiry
-# into the Guest panel, "salesdaddy" into Res By, show a picture -- and do
-# NOT save yet.
+# into the Guest panel and "salesdaddy" into Res By. 17 Dec 2026: the guest's
+# name goes in BOTH Surname and Given, the meal plan the guest chose goes in
+# Meal Plan (Reservation panel, near its foot), and the run SAVES with the
+# disk icon at the top right. The room rate is left as RMS quotes it.
 
 RES_BY = "salesdaddy"
 
@@ -1252,14 +1254,57 @@ def local_mobile(mobile: str) -> str:
 
 
 def guest_fields(guest: dict[str, str]) -> list[tuple[str, str]]:
-    """(RMS label, value) in the order the page lists them; blanks left out."""
-    surname, given = split_name(guest.get("name", ""))
-    addr = split_address(guest.get("address", ""))
-    pairs = [("Surname", surname), ("Given", given), ("Email", guest.get("email", "").strip()),
+    """(RMS label, value) in the order the page lists them; blanks left out.
+
+    The whole name goes in both Surname and Given (the owner, 17 Dec 2026).
+    Town and state the guest gave separately win; an older enquiry has only
+    the typed address, and they are read out of that.
+    """
+    name = " ".join(guest.get("name", "").split())
+    address = " ".join(guest.get("address", "").split())
+    town = " ".join(guest.get("town", "").split())
+    state = " ".join(guest.get("state", "").split())
+    if town:
+        pin = _PIN.search(address)
+        addr = {"line1": address.strip(" ,"), "town": town, "state": state,
+                "post_code": pin.group(1) + pin.group(2) if pin else ""}
+    else:
+        addr = split_address(address)
+        addr["state"] = state or addr["state"]
+    pairs = [("Surname", name), ("Given", name), ("Email", guest.get("email", "").strip()),
              ("Address Line 1", addr["line1"]), ("Town", addr["town"]), ("State", addr["state"]),
              ("Post Code", addr["post_code"]), ("Mobile", local_mobile(guest.get("mobile", ""))),
              ("Res By", RES_BY)]
     return [(k, v) for k, v in pairs if v]
+
+
+_MEAL_WORDS = {
+    "EP": ("ep", "room only", "european plan"),
+    "CP": ("cp", "continental plan", "bed and breakfast"),
+    "MAP": ("map", "modified american plan", "half board"),
+    "AP": ("ap", "american plan", "full board"),
+}
+
+
+def meal_plan_choice(code: str, options: list[str]) -> str | None:
+    """The option in RMS's Meal Plan list for EP / CP / MAP / AP, or None.
+
+    The code on its own first ("CP"), then the code or its name as a whole
+    word ("CP - Continental Plan"). "MAP" never takes "AP"'s option: words
+    are matched whole.
+    """
+    code = (code or "").strip().upper()
+    words = _MEAL_WORDS.get(code)
+    if not words:
+        return None
+    real = [o for o in options if _norm(o)]
+    for o in real:
+        if _norm(o) == code.lower():
+            return o
+    fits = [o for o in real if any(f" {w} " in f" {_norm(o)} " for w in words)]
+    if code == "AP":  # "Modified American Plan" holds "American Plan"
+        fits = [o for o in fits if "modified" not in _norm(o)]
+    return fits[0] if len(fits) == 1 else None
 
 
 #: The Mobile row holds the country's dial-code combo and then the number:
@@ -1307,8 +1352,8 @@ def _fill_box(frame, label: str, value: str, run: QuoteRun) -> str:
     return shown
 
 
-def fill_reservation(page, run: QuoteRun, guest: dict[str, str], tag: str) -> None:
-    """Fill the guest's details and Res By on the reservation page. Does NOT save."""
+def fill_reservation(page, run: QuoteRun, guest: dict[str, str], tag: str, save: bool = True) -> None:
+    """Fill the guest's details, Res By and Meal Plan, then save (unless told not to)."""
     frame = page.main_frame
     _settle(frame)
     # Quick Quote is closed now: searches cover the whole page again.
@@ -1322,9 +1367,145 @@ def fill_reservation(page, run: QuoteRun, guest: dict[str, str], tag: str) -> No
         except Exception as exc:  # noqa: BLE001
             raise QuoteStepFailed(f"{label}: {str(exc).splitlines()[0][:200]}") from exc
         run.did(label, shown)
+    code = (guest.get("meal_plan") or "").strip().upper()
+    if code:
+        try:
+            run.did("Meal Plan", _meal_plan(frame, page, code, run))
+        except QuoteStepFailed as exc:
+            raise QuoteStepFailed(f"Meal Plan: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise QuoteStepFailed(f"Meal Plan: {str(exc).splitlines()[0][:200]}") from exc
+    else:
+        run.did("Meal Plan", "the enquiry has none; left as RMS had it")
     page.wait_for_timeout(1_000)
     run.details["reservation_fields"] = _fields(frame)
-    _shoot(page, run, "Guest details filled (not saved)", tag)
+    if not save:
+        _shoot(page, run, "Guest details filled (not saved)", tag)
+        return
+    _shoot(page, run, "Details filled, before Save", tag)
+    run.did("Save", _save(frame, page, run, tag))
+
+
+def _meal_plan(frame, page, code: str, run: QuoteRun) -> str:
+    found = _mark(frame, "Meal Plan")
+    if not found:
+        raise QuoteStepFailed("could not find the Meal Plan box on the reservation page")
+    run.details.setdefault("boxes", {})["Meal Plan"] = found
+    want = lambda opts: meal_plan_choice(code, opts)  # noqa: E731
+    if "RMSComboInput" in found["cls"] or found["tag"] == "DIV" or found.get("combo"):
+        return _rms_combo(frame, found, want, f"Meal Plan {code}", run, typed=code)
+    return _choose(frame, page, frame.locator(found["selector"]), want, f"Meal Plan {code}", run)
+
+
+#: Res No reads "(New Reservation)" until RMS has saved it, then the number.
+_RES_NO_JS = """() => {
+  // The label itself, not the row around it (a row whose box holds no text
+  // reads as just its label too).
+  const leaves = [...document.querySelectorAll('td,th,label,span,div,a')]
+    .filter(e => e.offsetParent !== null && (e.innerText || '').trim().toLowerCase() === 'res no');
+  const leaf = leaves.find(e => !leaves.some(o => o !== e && e.contains(o)));
+  if (!leaf) return null;
+  const lr = leaf.getBoundingClientRect(), mid = (lr.top + lr.bottom) / 2;
+  const cells = [...document.querySelectorAll('input,td,span,div')].filter(c => {
+    if (c.offsetParent === null || leaf.contains(c) || c.contains(leaf)) return false;
+    const r = c.getBoundingClientRect();
+    return r.top <= mid && r.bottom >= mid && r.left >= lr.right - 4 && r.left - lr.right < 450;
+  });
+  for (const c of cells) {
+    const v = (c.value || c.innerText || '').trim();
+    if (v) return v.slice(0, 40);
+  }
+  return '';
+}"""
+
+#: The disk icon at the top right: the topmost, then rightmost, visible
+#: control whose title, tooltip, text or icon class says "save" -- but not
+#: "Save & Exit" / "Save and Close", which would leave the page before the
+#: Res No can be read.
+_MARK_SAVE_JS = """() => {
+  const says = e => [e.title, e.getAttribute('data-original-title'), e.getAttribute('aria-label'),
+                     e.getAttribute('ng-click'), (e.innerText || '').trim(), e.value,
+                     [...e.querySelectorAll('i,span,svg')].map(i => (i.className && i.className.baseVal !== undefined
+                        ? i.className.baseVal : i.className) || '').join(' '),
+                     (e.className && e.className.baseVal !== undefined ? e.className.baseVal : e.className) || '']
+    .filter(Boolean).join(' ').toLowerCase();
+  // Judge each clickable thing as a whole (its own title AND its icon), so
+  // the disk inside "Save & Exit" does not pass for Save on its own.
+  const CLICK = 'button,a,[ng-click],[role=button]';
+  const all = [...document.querySelectorAll(CLICK + ',i,span')]
+    .filter(e => e.offsetParent !== null && !e.closest('[data-hpm-root]'))
+    .map(e => e.matches(CLICK) ? e : (e.parentElement && e.parentElement.closest(CLICK)) || e);
+  const uniq = [...new Set(all)].filter(e => {
+    const s = says(e);
+    return /save/.test(s) && !/(exit|close|&|and\\s|draft|search)/.test(s)
+      && e.getBoundingClientRect().width > 0;
+  });
+  uniq.sort((a, b) => {
+    const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+    return (Math.round(ra.top / 20) - Math.round(rb.top / 20)) || (rb.left - ra.left);
+  });
+  document.querySelectorAll('[data-hpm="save"]').forEach(x => x.removeAttribute('data-hpm'));
+  const pick = uniq[0];
+  if (!pick) return null;
+  pick.setAttribute('data-hpm', 'save');
+  const r = pick.getBoundingClientRect();
+  return {tag: pick.tagName, html: pick.outerHTML.slice(0, 300), top: Math.round(r.top), left: Math.round(r.left),
+          others: uniq.slice(1, 6).map(e => e.outerHTML.slice(0, 160))};
+}"""
+
+#: Anything RMS put up after Save: an error toast, a field it refuses, or a
+#: question in a dialog.
+_AFTER_SAVE_JS = """() => [...document.querySelectorAll(
+    '.toast,.toast-message,.toast-error,.alert,.swal2-popup,.swal-modal,.modal.show,.modal.in,.bootbox,'
+    + '.k-notification,.text-danger,.error,.invalid-feedback,[role=alert],[role=dialog]')]
+  .filter(e => e.offsetParent !== null || getComputedStyle(e).position === 'fixed')
+  .map(e => (e.innerText || '').trim().replace(/\\s+/g, ' ')).filter(t => t).slice(0, 8)"""
+
+
+#: What sits in the top-right toolbar, for when Save is not recognised.
+_TOP_RIGHT_JS = """() => [...document.querySelectorAll('button,a,i,span,[ng-click],[role=button],img,svg')]
+  .filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.top < 70 && r.left > window.innerWidth / 2; })
+  .slice(0, 40).map(e => e.outerHTML.slice(0, 200))"""
+
+
+def _save(frame, page, run: QuoteRun, tag: str) -> str:
+    """Press Save and read back the Res No RMS gave the reservation."""
+    before = frame.evaluate(_RES_NO_JS)
+    run.details["res_no_before"] = before
+    found = frame.evaluate(_MARK_SAVE_JS)
+    run.details["save_button"] = found
+    if not found:
+        run.details["top_right_controls"] = frame.evaluate(_TOP_RIGHT_JS)
+        raise QuoteStepFailed("could not find the Save icon at the top right")
+    if not _click(frame.locator("[data-hpm='save']"), "Save", run):
+        raise QuoteStepFailed(f"could not click Save ({found.get('html', '')[:120]})")
+    run.details["save_clicked"] = True
+    number = None
+    said: list[str] = []
+    for _ in range(25):
+        page.wait_for_timeout(1_000)
+        now = frame.evaluate(_RES_NO_JS) or ""
+        if now and now != before and re.search(r"\d", now):
+            number = re.search(r"\d+", now).group(0)
+            break
+        said = frame.evaluate(_AFTER_SAVE_JS)
+        if said and any(w in " ".join(said).lower() for w in ("error", "required", "invalid", "fail",
+                                                               "cannot", "not allowed", "?")):
+            break
+    run.details["after_save_messages"] = said or frame.evaluate(_AFTER_SAVE_JS)
+    run.details["after_save_fields"] = _fields(frame)
+    _shoot(page, run, "After Save", tag)
+    if number:
+        run.details["res_no"] = number
+        return f"saved; RMS gave it Res No {number}"
+    if said:
+        raise QuoteStepFailed("pressed Save, and RMS said: " + " | ".join(said)[:400])
+    # Saved or not, nobody can tell from here: make sure the button is not
+    # pressed again blindly, which might book the room twice.
+    run.details["res_no"] = "unknown - check RMS"
+    raise QuoteStepFailed("pressed Save, but the Res No still shows "
+                          f"{(frame.evaluate(_RES_NO_JS) or before)!r}. Look in RMS for this guest "
+                          "before trying again")
 
 
 def save_details(run: QuoteRun, tag: str) -> str | None:

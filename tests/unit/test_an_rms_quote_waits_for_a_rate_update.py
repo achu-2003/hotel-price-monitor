@@ -45,7 +45,8 @@ def world(monkeypatch):
                           rms_shots=[], rms_details_path=None, check_in=None, check_out=None,
                           adults=2, children=0, room="Classic Room", raw_answers={},
                           guest_name="Ravi Kumar", mobile="+919876543210", email="r@x.in",
-                          address="Ooty, Tamil Nadu 643001")
+                          address="Ooty, Tamil Nadu 643001", town=None, state=None,
+                          meal_plan="CP", rms_res_no=None)
     hotel = SimpleNamespace(owner_user_id=OWNER)
     app = SimpleNamespace(login_url="u", client_number="c", username="n", encrypted_password="p",
                           encrypted_session_state=None)

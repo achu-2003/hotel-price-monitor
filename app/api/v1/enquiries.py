@@ -157,6 +157,7 @@ def _rms_out(e: BookingEnquiry) -> dict[str, Any]:
         "updated_at": e.rms_updated_at.isoformat() if e.rms_updated_at else None,
         "shots": [{"n": i, "label": s.get("label", "")} for i, s in enumerate(e.rms_shots or [])],
         "has_details": bool(e.rms_details_path),
+        "res_no": e.rms_res_no,
     }
 
 
@@ -164,10 +165,16 @@ def _rms_out(e: BookingEnquiry) -> dict[str, Any]:
 async def start_rms_quote(
     enquiry_id: int, request: Request, session: DbSession, user: AdminUser,
 ) -> dict[str, Any]:
-    """Walk this enquiry into RMS's Quick Quote. Saves nothing in RMS."""
+    """Walk this enquiry through RMS's Quick Quote and SAVE the reservation.
+
+    Refused once a run has saved it: a second press would book twice.
+    """
     from datetime import UTC, datetime
 
     enquiry = await _owned_enquiry(session, user, enquiry_id)
+    if enquiry.rms_res_no:
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            f"Already saved in RMS as Res No {enquiry.rms_res_no}.")
     if (enquiry.rms_state == "running" and enquiry.rms_updated_at is not None
             and (datetime.now(UTC) - enquiry.rms_updated_at).total_seconds() < _RMS_STALE_SECONDS):
         return _rms_out(enquiry)

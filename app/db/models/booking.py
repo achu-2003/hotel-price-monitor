@@ -56,6 +56,11 @@ class BookingEnquiry(Base, TimestampMixin):
     children: Mapped[int] = mapped_column(Integer, nullable=False)
     email: Mapped[str] = mapped_column(String(254), nullable=False)
     address: Mapped[str] = mapped_column(Text, nullable=False)
+    # 17 Dec 2026: asked separately for RMS's reservation page (migration 0040).
+    town: Mapped[str | None] = mapped_column(String(120))
+    state: Mapped[str | None] = mapped_column(String(80))
+    #: EP / CP / MAP / AP, as RMS names them; empty on older enquiries.
+    meal_plan: Mapped[str | None] = mapped_column(String(10))
     #: The answers exactly as the guest gave them, for when a date was read
     #: in a way somebody wants to check.
     raw_answers: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
@@ -71,3 +76,6 @@ class BookingEnquiry(Base, TimestampMixin):
     #: Every field each RMS screen showed, for fixing a step that missed.
     rms_details_path: Mapped[str | None] = mapped_column(String(500))
     rms_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    #: RMS's Res No once a run has SAVED the reservation (17 Dec 2026). Set,
+    #: the button no longer runs: a second press would book the room twice.
+    rms_res_no: Mapped[str | None] = mapped_column(String(40))

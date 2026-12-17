@@ -7,8 +7,10 @@
   A guest who taps "Book now" on the resort's WhatsApp and answers every
   question arrives here, one row per stay. Half-finished chats never do:
   only the flow's last step sends them. The status is for staff to track
-  the call back. "Get RMS quote" walks the enquiry into RMS's Quick
-  Quote with the rate updates' login and saves nothing there (15 Dec 2026).
+  the call back. "Book in RMS" walks the enquiry through RMS's Quick
+  Quote with the rate updates' login, fills the reservation page and, since
+  17 Dec 2026, SAVES it (Unconfirmed). Once saved the button is gone: a
+  second press would book the room twice.
 #}
 
 {% block content %}
@@ -24,7 +26,7 @@
     <thead>
       <tr>
         <th>Received</th><th>Guest</th><th>Mobile</th><th>Room</th>
-        <th>Stay</th><th>Guests</th><th>Email</th><th>Address</th><th>Status</th><th>RMS</th>
+        <th>Stay</th><th>Guests</th><th>Meal plan</th><th>Email</th><th>Address</th><th>Status</th><th>RMS</th>
       </tr>
     </thead>
     <tbody>
@@ -47,8 +49,10 @@
           {{ e.adults }} adult{{ 's' if e.adults != 1 }}
           {% if e.children %}, {{ e.children }} child{{ 'ren' if e.children != 1 }}{% endif %}
         </td>
+        <td class="nowrap">{{ e.meal_plan or '—' }}</td>
         <td class="truncate" title="{{ e.email }}">{{ e.email }}</td>
-        <td class="truncate muted" title="{{ e.address }}">{{ e.address }}</td>
+        {% set place = [e.address, e.town, e.state]|select|join(', ') %}
+        <td class="truncate muted" title="{{ place }}">{{ place }}</td>
         <td>
           {% if is_admin %}
           <select class="enquiry-status" data-enquiry-id="{{ e.id }}">
@@ -61,9 +65,11 @@
           {% endif %}
         </td>
         <td class="rms-quote" data-enquiry-id="{{ e.id }}" data-state="{{ e.rms_state or '' }}">
-          {% if is_admin %}
+          {% if e.rms_res_no %}
+          <div><strong>RMS Res No {{ e.rms_res_no }}</strong></div>
+          {% elif is_admin %}
           <button type="button" class="rms-quote-start" data-enquiry-id="{{ e.id }}"
-                  {{ 'disabled' if e.rms_state == 'running' }}>Get RMS quote</button>
+                  {{ 'disabled' if e.rms_state == 'running' }}>Book in RMS</button>
           {% endif %}
           <div class="rms-quote-message muted">
             {% if e.rms_state %}{{ e.rms_state|capitalize }}{% if e.rms_updated_at %} · {{ e.rms_updated_at|localtime('%d %b %H:%M') }}{% endif %}: {{ e.rms_message }}{% endif %}

@@ -23,7 +23,8 @@ from pydantic import SecretStr
 
 from app.api.v1 import enquiries as enquiries_api
 from app.services.booking_enquiry import (
-    Enquiry, enquiry_from_lead, problem_note, received_note, resolve_stay, verify_signature,
+    Enquiry, enquiry_from_lead, meal_plan, problem_note, received_note, resolve_stay,
+    verify_signature,
 )
 from app.workers import tasks_enquiries
 
@@ -340,3 +341,34 @@ def test_a_busy_sales_daddy_is_asked_again_later(salesdaddy, saved):
     with pytest.raises(tasks_enquiries.Retryable):
         tasks_enquiries.ingest.run(LEAD)
     assert saved == []
+
+
+# -- town, state and meal plan (17 Dec 2026) -----------------------------------
+
+
+def test_town_state_and_meal_plan_are_carried():
+    e = enquiry_from_lead(lead(town="Tirupattur", state="Tamil Nadu", meal_plan="MAP"), today=TODAY)
+    assert (e.town, e.state, e.meal_plan) == ("Tirupattur", "Tamil Nadu", "MAP")
+
+
+def test_an_older_lead_without_them_is_still_an_enquiry():
+    e = enquiry_from_lead(lead(), today=TODAY)
+    assert (e.town, e.state, e.meal_plan) == ("", "", None)
+
+
+def test_a_town_without_a_street_address_is_enough():
+    e = enquiry_from_lead(lead(address="", town="Vellore"), today=TODAY)
+    assert e.town == "Vellore" and e.address == ""
+
+
+@pytest.mark.parametrize("typed, code", [
+    ("CP", "CP"), ("cp - with breakfast", "CP"), ("Room only", "EP"),
+    ("MAP – Breakfast + 1 meal", "MAP"), ("AP – All meals", "AP"), ("ap", "AP"),
+])
+def test_the_meal_plan_is_read_as_rmss_code(typed, code):
+    assert meal_plan(typed) == code
+
+
+def test_a_meal_plan_that_cannot_be_read_says_so():
+    problems = enquiry_from_lead(lead(meal_plan="something nice"), today=TODAY)
+    assert problems == ['could not read the meal plan "something nice"']

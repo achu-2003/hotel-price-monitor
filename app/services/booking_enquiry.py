@@ -4,7 +4,8 @@ THE FLOW
 ========
 AGS Holiday Resort's WhatsApp number runs on Sales Daddy. A guest who taps
 "Book now" walks through a chat flow there (name, mobile, room, dates, adults,
-children, email, address), and each answer is saved on their lead under
+children, email, address, town and state, meal plan -- the last two added
+17 Dec 2026 for the RMS reservation page), and each answer is saved on their lead under
 ``lead.custom.*``. Only the LAST step moves the lead to the "Room enquiry"
 stage, and only that stage change makes Sales Daddy's automation call our
 webhook, so a guest who stops half way is never sent here.
@@ -51,7 +52,33 @@ KEYS = {
     "children": "children",
     "email": "email",
     "address": "address",
+    "town": "town",
+    "state": "state",
+    "meal_plan": "meal_plan",
 }
+
+#: RMS's meal plans, as the flow saves them. A guest who typed instead of
+#: tapping is read by these words too.
+MEAL_PLANS = ("EP", "CP", "MAP", "AP")
+_MEAL_WORDS = {
+    "EP": ("ep", "room only", "european", "no meal", "no meals", "without food"),
+    "CP": ("cp", "continental", "breakfast", "bed and breakfast"),
+    "MAP": ("map", "modified american", "half board"),
+    "AP": ("ap", "american plan", "all meals", "full board"),
+}
+
+
+def meal_plan(text: str) -> str | None:
+    """"CP", "cp - with breakfast", "Room only" -> the RMS code, else None.
+
+    MAP and AP are checked before CP: "MAP – Breakfast + 1 meal" names
+    breakfast too.
+    """
+    s = " " + re.sub(r"[^a-z]+", " ", (text or "").lower()) + " "
+    for code in ("MAP", "AP", "EP", "CP"):
+        if any(f" {w} " in s for w in _MEAL_WORDS[code]):
+            return code
+    return None
 
 _EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -271,6 +298,10 @@ class Enquiry:
     children: int
     email: str
     address: str
+    town: str = ""
+    state: str = ""
+    #: EP / CP / MAP / AP; None from a flow that did not ask (before 17 Dec).
+    meal_plan: str | None = None
     raw: dict = field(default_factory=dict)
 
     @property
@@ -362,8 +393,14 @@ def enquiry_from_lead(lead: dict, *, today: date) -> Enquiry | list[str]:
         problems.append(f'email "{email}" is not an email address')
 
     address = _text(get("address"))
-    if not address:
+    town = _text(get("town"))
+    if not address and not town:
         problems.append("address is missing")
+
+    meal_text = _text(get("meal_plan"))
+    meal = meal_plan(meal_text) if meal_text else None
+    if meal_text and meal is None:
+        problems.append(f'could not read the meal plan "{meal_text}"')
 
     if problems:
         return problems
@@ -380,6 +417,9 @@ def enquiry_from_lead(lead: dict, *, today: date) -> Enquiry | list[str]:
         children=children,
         email=email[:254],
         address=address[:1000],
+        town=town[:120],
+        state=_text(get("state"))[:80],
+        meal_plan=meal,
         raw={k: custom.get(v) for k, v in KEYS.items() if v in custom},
     )
 
