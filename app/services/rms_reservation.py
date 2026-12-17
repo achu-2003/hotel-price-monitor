@@ -1406,11 +1406,17 @@ _RES_NO_JS = """() => {
   const leaf = leaves.find(e => !leaves.some(o => o !== e && e.contains(o)));
   if (!leaf) return null;
   const lr = leaf.getBoundingClientRect(), mid = (lr.top + lr.bottom) / 2;
+  // Only cells one line high: a box around all the rows also crosses the
+  // label's line, and read as the dates below it (17 Dec 2026). The box
+  // RMS shows the number in is an <input> (a "(New Reservation)" one before).
+  const lh = Math.max(lr.height, 16);
   const cells = [...document.querySelectorAll('input,td,span,div')].filter(c => {
     if (c.offsetParent === null || leaf.contains(c) || c.contains(leaf)) return false;
     const r = c.getBoundingClientRect();
-    return r.top <= mid && r.bottom >= mid && r.left >= lr.right - 4 && r.left - lr.right < 450;
-  });
+    return r.top <= mid && r.bottom >= mid && r.left >= lr.right - 4 && r.left - lr.right < 450
+      && r.height <= lh * 2.2 && (c.tagName === 'INPUT' || !c.querySelector('input,td,span,div'));
+  }).sort((a, b) => (b.tagName === 'INPUT') - (a.tagName === 'INPUT')
+                    || a.getBoundingClientRect().left - b.getBoundingClientRect().left);
   for (const c of cells) {
     const v = (c.value || c.innerText || '').trim();
     if (v) return v.slice(0, 40);
@@ -1435,9 +1441,12 @@ _MARK_SAVE_JS = """() => {
   const all = [...document.querySelectorAll(CLICK + ',i,span')]
     .filter(e => e.offsetParent !== null && !e.closest('[data-hpm-root]'))
     .map(e => e.matches(CLICK) ? e : (e.parentElement && e.parentElement.closest(CLICK)) || e);
-  const uniq = [...new Set(all)].filter(e => {
+  // RMS's own (17 Dec 2026): Save runs beginSaveRes(), Save & Exit runs
+  // SaveResAndExit(); both are styled "btn-close", so "close" is no sign.
+  const own = [...new Set(all)].filter(e => /beginsaveres\(/i.test(e.getAttribute('ng-click') || ''));
+  const uniq = own.length ? own : [...new Set(all)].filter(e => {
     const s = says(e);
-    return /save/.test(s) && !/(exit|close|&|and\\s|draft|search)/.test(s)
+    return /save/.test(s) && !/(exit|&|and\\s|draft|search)/.test(s)
       && e.getBoundingClientRect().width > 0;
   });
   uniq.sort((a, b) => {
