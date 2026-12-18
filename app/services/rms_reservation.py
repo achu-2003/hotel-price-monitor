@@ -1471,16 +1471,76 @@ _AFTER_SAVE_JS = """() => [...document.querySelectorAll(
                  return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; })
   .map(e => (e.innerText || '').trim().replace(/\\s+/g, ' ')).filter(t => t).slice(0, 8)"""
 
-#: The "Yes" of the question RMS put up: the last visible button so named.
+#: The "Yes" of the occupancy question RMS put up. RMS's dialog Yes need not
+#: be a <button> (18 Dec 2026: a button-only search found nothing on the real
+#: page), so anything visible whose own text is just "Yes" counts -- a div,
+#: span or label with a click handler too. One inside the box that asks the
+#: question wins over one elsewhere; among equals, the innermost, then last.
 _MARK_YES_JS = """() => {
-  const yes = [...document.querySelectorAll('button,a,input[type=button],input[type=submit],[role=button]')]
-    .filter(e => { const r = e.getBoundingClientRect();
-                   return r.width > 0 && r.height > 0 && (e.innerText || e.value || '').trim().toLowerCase() === 'yes'; });
   document.querySelectorAll('[data-hpm="yes"]').forEach(x => x.removeAttribute('data-hpm'));
-  if (!yes.length) return false;
-  yes[yes.length - 1].setAttribute('data-hpm', 'yes');
+  const shown = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e);
+                       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+  const txt = e => ((e.tagName === 'INPUT' ? e.value : e.innerText) || '').trim().toLowerCase();
+  const isYes = e => /^[^a-z0-9]*yes[^a-z0-9]*$/.test(txt(e));
+  const SEL = 'button,a,input[type=button],input[type=submit],[role=button],[ng-click],[onclick],'
+            + '.btn,div,span,label,li,td';
+  let yes = [...document.querySelectorAll(SEL)].filter(e => shown(e) && isYes(e));
+  // A "Yes" wrapped in a "Yes" (div > span): keep the clickable or outer one
+  // only when the inner one is not itself clickable.
+  const CLICK = 'button,a,input,[role=button],[ng-click],[onclick],.btn';
+  yes = yes.filter(e => !yes.some(o => o !== e && e.contains(o) && !e.matches(CLICK)));
+  if (!yes.length) return {found: false, html: []};
+  const asks = [...document.querySelectorAll('div,section,form,table,[role=dialog]')]
+    .filter(e => shown(e) && /occupants/i.test(e.innerText || '') && /proceed/i.test(e.innerText || ''))
+    .sort((a, b) => (a.innerText || '').length - (b.innerText || '').length)[0];
+  // The nearest box around the question that holds a Yes: the dialog. Going
+  // further up reaches the whole page, and a "Yes" in some grid cell with it.
+  let near = [];
+  for (let p = asks, i = 0; p && i < 6 && !near.length; p = p.parentElement, i++)
+    near = yes.filter(e => p.contains(e));
+  const pool = near.length ? near : yes;
+  const clickable = pool.filter(e => e.matches(CLICK));
+  const pick = (clickable.length ? clickable : pool).slice(-1)[0];
+  pick.setAttribute('data-hpm', 'yes');
+  return {found: true, html: pool.slice(-4).map(e => e.outerHTML.slice(0, 200)),
+          picked: pick.outerHTML.slice(0, 200), in_question: near.length > 0};
+}"""
+
+#: A click from inside the page, for a Yes that Playwright's click cannot
+#: land on (covered by a backdrop, or not a real control).
+_JS_CLICK_YES = """() => {
+  const e = document.querySelector('[data-hpm="yes"]');
+  if (!e) return false;
+  for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup'])
+    e.dispatchEvent(new MouseEvent(t, {bubbles: true, cancelable: true, view: window}));
+  e.click();
   return true;
 }"""
+
+
+def _press_yes(frame, page, run: QuoteRun, by_script: bool = False) -> bool:
+    """Press RMS's Yes, looking in the reservation's frame first, then every
+    other frame of the page. A normal click, a forced one, then a click from
+    inside the page -- straight to that last one when ``by_script``: a forced
+    click "lands" on whatever covers Yes, so a second try must not repeat it."""
+    frames = [frame] + [f for f in page.frames if f is not frame]
+    for f in frames:
+        try:
+            found = f.evaluate(_MARK_YES_JS)
+        except Exception:  # noqa: BLE001 -- a frame going away mid-search
+            continue
+        run.details.setdefault("yes_search", []).append({"frame": f.url[:120], **(found or {})})
+        if not (found or {}).get("found"):
+            continue
+        if not by_script and _click(f.locator("[data-hpm='yes']"), "Yes", run):
+            return True
+        try:
+            if f.evaluate(_JS_CLICK_YES):
+                run.details["yes_clicked_by"] = "page script"
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
 
 
 def over_capacity_question(said: list[str]) -> bool:
@@ -1511,7 +1571,7 @@ def _save(frame, page, run: QuoteRun, tag: str) -> str:
     run.details["save_clicked"] = True
     number = None
     said: list[str] = []
-    answered = False
+    answered = 0
     for _ in range(30):
         page.wait_for_timeout(1_000)
         now = frame.evaluate(_RES_NO_JS) or ""
@@ -1519,16 +1579,24 @@ def _save(frame, page, run: QuoteRun, tag: str) -> str:
             number = re.search(r"\d+", now).group(0)
             break
         said = frame.evaluate(_AFTER_SAVE_JS)
-        if not answered and over_capacity_question(said):
+        # Asked again after Yes: the press did not land, so try once more
+        # (the owner, 18 Dec 2026: it has to click Yes).
+        if answered < 2 and over_capacity_question(said):
             # More guests than the room holds: the owner's rule is to save
             # anyway (Unconfirmed); staff sort out the beds on the call.
             run.details["over_capacity"] = " | ".join(said)[:400]
-            _shoot(page, run, "RMS asked: more guests than the room holds", tag)
-            if not frame.evaluate(_MARK_YES_JS) or not _click(frame.locator("[data-hpm='yes']"), "Yes", run):
+            if not answered:
+                _shoot(page, run, "RMS asked: more guests than the room holds", tag)
+            else:
+                page.wait_for_timeout(1_500)  # a dialog still fading out is not "asked again"
+                if not over_capacity_question(frame.evaluate(_AFTER_SAVE_JS)):
+                    continue
+            if not _press_yes(frame, page, run, by_script=answered > 0):
                 raise QuoteStepFailed("RMS asked about more guests than the room holds, "
                                       "but its Yes button could not be clicked")
-            answered = True
-            run.did("Over room capacity", "RMS asked; pressed Yes")
+            answered += 1
+            if answered == 1:
+                run.did("Over room capacity", "RMS asked; pressed Yes")
             said = []
             continue
         if said and any(w in " ".join(said).lower() for w in ("error", "required", "invalid", "fail",
