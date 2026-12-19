@@ -648,8 +648,34 @@ class PlaywrightDirectSiteAdapter:
             refundable=_refundable(card, selectors),
             is_available=is_available,
             rooms_left=parse_rooms_left(_text_in(card, selectors.get("rooms_left"))),
+            site_room_id=_site_room_id(card),
             raw_payload={"card_text": card_text[:1000]},
         )
+
+
+#: Booking.com stamps every rate row ``data-block-id="<room>_<plan>_..."``;
+#: the first number is the ROOM's id, the same on every plan of that room.
+_BLOCK_ID_ROOM = re.compile(r"^(\d{6,})_\d+_")
+
+
+def _site_room_id(card) -> str | None:
+    """The site's own id for the room on this row, where the row carries one.
+
+    WHY NOT JUST THE NAME. On some fetches Booking.com prints a room's name
+    as a category -- "Double", "Family", "Single", "Suite Room" -- over the
+    very same rooms and prices (ASG, Sterling and Peters Park all showed it
+    overnight on 19 Dec). Ingest filed each such name as a new room, so the
+    hotel grew rooms nobody sells, the real ones looked "gone", and Attention
+    asked whether a mapped room had been renamed. The id never changes with
+    the wording, and ingest already prefers an id it has seen
+    (``ingest._resolve_by_site_id``), so passing it on is the whole fix.
+    """
+    try:
+        block = card.get_attribute("data-block-id")
+    except PlaywrightError:
+        return None
+    match = _BLOCK_ID_ROOM.match(block or "")
+    return match.group(1) if match else None
 
 
 def _meal_plan(card, selectors: dict, card_text: str) -> str | None:

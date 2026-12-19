@@ -199,6 +199,9 @@ class _Node:
     def inner_text(self) -> str:
         return self._text
 
+    def get_attribute(self, _name):
+        return None
+
     def query_selector(self, selector: str):
         return self._children.get(selector)
 

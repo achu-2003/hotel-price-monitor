@@ -90,6 +90,9 @@ class _Card:
     def __init__(self, name: str | None = None, price: str | None = None, text: str = ""):
         self._name, self._price, self._text = name, price, text
 
+    def get_attribute(self, _name):
+        return None
+
     def query_selector(self, selector):
         if selector == "div.inMrU" and self._name is not None:
             return _Element(self._name)
