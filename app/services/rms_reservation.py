@@ -1518,7 +1518,12 @@ _JS_CLICK_YES = """() => {
 }"""
 
 
-def _press_yes(frame, page, run: QuoteRun, by_script: bool = False) -> bool:
+#: The same search for the "Ok" of a message box (the teal Ok under "maximum
+#: availability has been reached"). Same marker, same click.
+_MARK_OK_JS = _MARK_YES_JS.replace("yes[^a-z0-9]", "ok[^a-z0-9]")
+
+
+def _press_yes(frame, page, run: QuoteRun, by_script: bool = False, mark_js: str = _MARK_YES_JS) -> bool:
     """Press RMS's Yes, looking in the reservation's frame first, then every
     other frame of the page. A normal click, a forced one, then a click from
     inside the page -- straight to that last one when ``by_script``: a forced
@@ -1526,7 +1531,7 @@ def _press_yes(frame, page, run: QuoteRun, by_script: bool = False) -> bool:
     frames = [frame] + [f for f in page.frames if f is not frame]
     for f in frames:
         try:
-            found = f.evaluate(_MARK_YES_JS)
+            found = f.evaluate(mark_js)
         except Exception:  # noqa: BLE001 -- a frame going away mid-search
             continue
         run.details.setdefault("yes_search", []).append({"frame": f.url[:120], **(found or {})})
@@ -1572,6 +1577,8 @@ def _save(frame, page, run: QuoteRun, tag: str) -> str:
     number = None
     said: list[str] = []
     answered = 0
+    oked = 0
+    told: list[str] = []  # every message box RMS put up, whether or not Ok cleared it
     for _ in range(30):
         page.wait_for_timeout(1_000)
         now = frame.evaluate(_RES_NO_JS) or ""
@@ -1599,6 +1606,19 @@ def _save(frame, page, run: QuoteRun, tag: str) -> str:
                 run.did("Over room capacity", "RMS asked; pressed Yes")
             said = []
             continue
+        # Any other message box: the owner (21 Dec 2026) -- click Ok and RMS
+        # goes on to make the reservation ("maximum availability has been
+        # reached" included). Wait for the Res No after each Ok; whatever was
+        # said is kept, to be reported if no number ever comes.
+        if said and oked < 3 and not over_capacity_question(said):
+            if _press_yes(frame, page, run, by_script=oked > 0, mark_js=_MARK_OK_JS):
+                oked += 1
+                told.append(" | ".join(said)[:300])
+                run.details["pressed_ok_on"] = told
+                run.did("RMS message", "pressed Ok: " + told[-1])
+                said = []
+                page.wait_for_timeout(1_500)
+                continue
         if said and any(w in " ".join(said).lower() for w in ("error", "required", "invalid", "fail",
                                                                "cannot", "not allowed", "?")):
             break
@@ -1607,7 +1627,11 @@ def _save(frame, page, run: QuoteRun, tag: str) -> str:
     _shoot(page, run, "After Save", tag)
     if number:
         run.details["res_no"] = number
-        return f"saved; RMS gave it Res No {number}"
+        note = f" (RMS said first: {told[0]}; pressed Ok)" if told else ""
+        return f"saved; RMS gave it Res No {number}{note}"
+    if told and not said:
+        raise QuoteStepFailed("pressed Save, and RMS said: " + " | ".join(told)[:400]
+                              + ". Pressed Ok, but no Res No followed")
     if said:
         raise QuoteStepFailed("pressed Save, and RMS said: " + " | ".join(said)[:400])
     # Saved or not, nobody can tell from here: make sure the button is not
