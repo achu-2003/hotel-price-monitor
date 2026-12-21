@@ -547,6 +547,54 @@ def _keep_dialog_html(scope, owner_user_id: int) -> None:
         log.warning("rate_app_dialog_capture_failed", error=str(exc))
 
 
+def _human_check(page) -> bool:
+    """Cloudflare's "Performing security verification" page (RMS sits behind it)."""
+    try:
+        if "challenges.cloudflare.com" in " ".join(f.url for f in page.frames):
+            return True
+        text = (page.title() or "") + " " + (page.inner_text("body", timeout=1_500) or "")
+    except Exception:  # noqa: BLE001 -- a page mid-navigation is not a check
+        return False
+    text = text.lower()
+    return "performing security verification" in text or "verify you are human" in text \
+        or "just a moment" in text
+
+
+def _wait_out_human_check(page, owner_user_id: int) -> LoginProbe | None:
+    """Give the owner the chance to tick Cloudflare's "Verify you are human".
+
+    Only a person can: this never clicks it. With a visible browser window
+    (BROWSER_HEADLESS=false, on the owner's own machine) it waits for the box
+    to be ticked and then carries on; headless, or if nobody ticks it in time,
+    it stops and says so, instead of failing later on a page with no form.
+    Returns None when there is no check (or it was passed).
+    """
+    if not _human_check(page):
+        return None
+    from app.config import get_settings
+
+    settings = get_settings()
+    if not settings.browser_headless:
+        log.info("rms_human_check_waiting", seconds=settings.rms_human_check_wait_seconds)
+        for _ in range(max(1, settings.rms_human_check_wait_seconds // 2)):
+            page.wait_for_timeout(2_000)
+            if not _human_check(page):
+                try:
+                    page.wait_for_load_state("networkidle", timeout=15_000)
+                except Exception:  # noqa: BLE001
+                    pass
+                return None
+    how = ("Nobody ticked it in the browser window in time. " if not settings.browser_headless
+           else "This browser has no window to tick it in (BROWSER_HEADLESS is true). ")
+    return LoginProbe(
+        ok=False,
+        message=("RMS asked for a human check (Cloudflare: Verify you are human). " + how
+                 + "Run it again with a visible browser and tick the box when it appears."),
+        landed_url=page.url, landed_title=page.title(),
+        screenshot_path=_screenshot(page, owner_user_id),
+    )
+
+
 def attempt_login(
     *,
     login_url: str,
@@ -594,6 +642,9 @@ def attempt_login(
             except Exception:  # noqa: BLE001
                 pass
 
+            blocked = _wait_out_human_check(page, owner_user_id)
+            if blocked is not None:
+                return blocked
             password_box, scope, texts = _find_form(page)
             filled: dict[str, str] = {}
 
@@ -656,6 +707,9 @@ def attempt_login(
 
             pressed = _submit(scope, page, password_box)
             _settle(page)
+            blocked = _wait_out_human_check(page, owner_user_id)
+            if blocked is not None:
+                return blocked
             unasked = (
                 " The page had no box for the client number, so it was not entered."
                 if client_number.strip() and "client_number" not in filled

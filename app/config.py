@@ -117,6 +117,9 @@ class Settings(BaseSettings):
 
     # ── playwright ───────────────────────────────────────────────────
     browser_headless: bool = True
+    # How long a visible browser waits for the owner to tick RMS's Cloudflare
+    # "Verify you are human" box before the run gives up.
+    rms_human_check_wait_seconds: int = 240
     browser_locale: str = "en-IN"
     browser_timezone: str = "Asia/Kolkata"
     browser_nav_timeout_ms: int = 45_000
