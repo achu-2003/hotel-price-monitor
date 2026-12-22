@@ -31,7 +31,7 @@ RUN playwright install chromium --with-deps
 # and Chrome opens its window there.
 RUN playwright install chrome \
     && apt-get update \
-    && apt-get install -y --no-install-recommends xvfb xauth \
+    && apt-get install -y --no-install-recommends xvfb xauth x11vnc novnc websockify \
     && rm -rf /var/lib/apt/lists/*
 
 COPY alembic.ini .
@@ -57,4 +57,9 @@ USER appuser
 #                           never starts the worker. Chrome opens only when the
 #                           first Goibibo check arrives, long after Xvfb is up.
 ENV DISPLAY=:99
-CMD ["sh", "-c", "Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp & exec celery -A app.workers.celery_app worker -Q browser -c 3 --max-tasks-per-child 20 -Ofair --loglevel INFO"]
+# x11vnc + noVNC: lets the owner SEE this virtual screen in a browser to tick
+# RMS's Cloudflare "Verify you are human" once (scripts/rms_human_check.py,
+# docs/HUMAN-CHECK.md). x11vnc takes only local connections; noVNC listens on
+# 6080 inside the container and compose publishes it on the HOST'S LOOPBACK
+# only, so it is reached through an SSH tunnel and never from the internet.
+CMD ["sh", "-c", "Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp & (sleep 3; x11vnc -display :99 -localhost -nopw -forever -shared -quiet >/tmp/x11vnc.log 2>&1 &) ; (websockify --web /usr/share/novnc 6080 localhost:5900 >/tmp/novnc.log 2>&1 &) ; exec celery -A app.workers.celery_app worker -Q browser -c 3 --max-tasks-per-child 20 -Ofair --loglevel INFO"]

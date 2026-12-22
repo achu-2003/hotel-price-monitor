@@ -129,6 +129,10 @@ services:
       # it refuses this server's own address. See docker/Dockerfile.warp.
       # Set it empty in Coolify to read Goibibo directly again.
       BROWSER_VISITOR_PROXY: ${BROWSER_VISITOR_PROXY:-socks5://warp:40000}
+    # The noVNC viewer of the virtual screen, on the HOST'S LOOPBACK ONLY:
+    # reach it with `ssh -L 6080:127.0.0.1:6080 <server>` (docs/HUMAN-CHECK.md).
+    ports:
+      - "127.0.0.1:6080:6080"
     volumes:
       - artifacts:/data/artifacts
     depends_on:
